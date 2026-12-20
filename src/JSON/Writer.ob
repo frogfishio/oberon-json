@@ -1,0 +1,378 @@
+MODULE JSON.Writer;
+IMPORT Bytes, UTF8 := Text.UTF8;
+
+CONST
+  Ok* = 0; WouldBlock* = 1; InvalidState* = 2; InvalidRange* = 3;
+  NoSpace* = 4; Syntax* = 5; TooDeep* = 6; TooLarge* = 7; Busy* = 8; Incomplete* = 9;
+  MaxDepth* = 64;
+  ObjFirst = 1; ObjValue = 2; ObjAfter = 3; ArrFirst = 4; ArrAfter = 5;
+
+TYPE Writer* = RECORD
+  active, external: BOOLEAN; maxDepth, tokenLimit, depth, root, pending, cursor: INTEGER;
+  phase: ARRAY MaxDepth OF INTEGER
+END;
+
+PROCEDURE Init*(VAR w: Writer; depth, tokenBytes: INTEGER): BOOLEAN;
+VAR fresh: Writer; ok: BOOLEAN;
+BEGIN
+  ok := (depth >= 0) & (depth <= MaxDepth) & (tokenBytes >= 0);
+  IF ok THEN w := fresh; w.active := TRUE; w.maxDepth := depth; w.tokenLimit := tokenBytes END
+RETURN ok END Init;
+
+PROCEDURE InitWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; depth, tokenBytes: INTEGER): BOOLEAN;
+VAR fresh: Writer; ok: BOOLEAN;
+BEGIN
+  ok := (depth >= 0) & (depth <= LEN(stack)) & (tokenBytes >= 0);
+  IF ok THEN w := fresh; w.active := TRUE; w.external := TRUE; w.maxDepth := depth; w.tokenLimit := tokenBytes END
+RETURN ok END InitWithStack;
+
+PROCEDURE Available(VAR w: Writer): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~w.active THEN status := InvalidState ELSIF w.pending # 0 THEN status := Busy ELSE status := Ok END
+RETURN status END Available;
+
+PROCEDURE CanValue(VAR w: Writer; VAR stack: ARRAY OF INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; p: INTEGER;
+BEGIN
+  IF w.depth = 0 THEN ok := w.root = 0
+  ELSE p := stack[w.depth-1]; ok := (p = ObjValue) OR (p = ArrFirst) OR (p = ArrAfter) END
+RETURN ok END CanValue;
+
+PROCEDURE Prefix(VAR w: Writer; VAR stack: ARRAY OF INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF w.depth > 0 THEN IF stack[w.depth-1] = ArrAfter THEN n := 1 END END
+RETURN n END Prefix;
+
+PROCEDURE Accept(VAR w: Writer; VAR stack: ARRAY OF INTEGER);
+BEGIN
+  IF w.depth = 0 THEN w.root := 1
+  ELSIF stack[w.depth-1] = ObjValue THEN stack[w.depth-1] := ObjAfter
+  ELSE stack[w.depth-1] := ArrAfter END
+END Accept;
+
+PROCEDURE Simple(VAR w: Writer; VAR stack: ARRAY OF INTEGER; VAR stage: ARRAY OF BYTE; b: BYTE; kind: INTEGER): INTEGER;
+VAR status, n: INTEGER;
+BEGIN
+  status := Available(w);
+  IF status = Ok THEN
+    IF (kind = 1) OR (kind = 2) THEN
+      IF ~CanValue(w, stack) THEN status := InvalidState
+      ELSIF w.depth = w.maxDepth THEN status := TooDeep
+      ELSE
+        n := Prefix(w, stack);
+        IF LEN(stage) < n+1 THEN status := NoSpace
+        ELSE
+          IF n = 1 THEN stage[0] := 44 END; stage[n] := b; w.pending := n+1; w.cursor := 0;
+          Accept(w, stack); IF kind = 1 THEN stack[w.depth] := ObjFirst ELSE stack[w.depth] := ArrFirst END;
+          INC(w.depth)
+        END
+      END
+    ELSE
+      IF w.depth = 0 THEN status := InvalidState
+      ELSIF (kind = 3) & (stack[w.depth-1] # ObjFirst) & (stack[w.depth-1] # ObjAfter) THEN status := InvalidState
+      ELSIF (kind = 4) & (stack[w.depth-1] # ArrFirst) & (stack[w.depth-1] # ArrAfter) THEN status := InvalidState
+      ELSIF LEN(stage) < 1 THEN status := NoSpace
+      ELSE stage[0] := b; w.pending := 1; w.cursor := 0; DEC(w.depth) END
+    END
+  END
+RETURN status END Simple;
+PROCEDURE ValidRange(n, start, count: INTEGER): BOOLEAN;
+RETURN (start >= 0) & (start <= n) & (count >= 0) & (count <= n-start)
+END ValidRange;
+
+PROCEDURE Reserve(VAR room: INTEGER; n: INTEGER; VAR fit: BOOLEAN);
+BEGIN IF room < n THEN fit := FALSE ELSE DEC(room, n) END END Reserve;
+
+PROCEDURE Hex(n: INTEGER): BYTE;
+VAR b: BYTE;
+BEGIN IF n < 10 THEN b := 48+n ELSE b := 87+n END RETURN b END Hex;
+
+PROCEDURE StringToken(VAR w: Writer; VAR stack: ARRAY OF INTEGER; data: ARRAY OF BYTE; start, count: INTEGER;
+                      VAR stage: ARRAY OF BYTE; key: BOOLEAN): INTEGER;
+VAR status, at, room, i, p, b, prefix: INTEGER; part: Bytes.Range; fit: BOOLEAN;
+BEGIN
+  status := Available(w);
+  IF status = Ok THEN
+    IF ~ValidRange(LEN(data), start, count) THEN status := InvalidRange
+    ELSIF count > w.tokenLimit THEN status := TooLarge
+    ELSIF key & (w.depth = 0) THEN status := InvalidState
+    ELSIF key & (stack[w.depth-1] # ObjFirst) & (stack[w.depth-1] # ObjAfter) THEN status := InvalidState
+    ELSIF ~key & ~CanValue(w, stack) THEN status := InvalidState
+    ELSE
+      part.start := start; part.count := count; status := UTF8.Validate(data, part, at);
+      IF status # UTF8.Ok THEN status := Syntax
+      ELSE
+        status := Ok; prefix := 0;
+        IF key THEN IF stack[w.depth-1] = ObjAfter THEN prefix := 1 END ELSE prefix := Prefix(w, stack) END;
+        room := LEN(stage); fit := TRUE; Reserve(room, prefix, fit); Reserve(room, 2, fit);
+        IF key THEN Reserve(room, 1, fit) END;
+        FOR i := 0 TO count-1 DO
+          b := data[start+i];
+          IF b < 32 THEN Reserve(room, 6, fit)
+          ELSIF (b = 34) OR (b = 92) THEN Reserve(room, 2, fit)
+          ELSE Reserve(room, 1, fit) END
+        END;
+        IF ~fit THEN status := NoSpace
+        ELSE
+          p := 0; IF prefix = 1 THEN stage[p] := 44; INC(p) END;
+          stage[p] := 34; INC(p);
+          FOR i := 0 TO count-1 DO
+            b := data[start+i];
+            IF b < 32 THEN
+              stage[p] := 92; stage[p+1] := 117; stage[p+2] := 48; stage[p+3] := 48;
+              stage[p+4] := Hex(b DIV 16); stage[p+5] := Hex(b MOD 16); INC(p, 6)
+            ELSIF (b = 34) OR (b = 92) THEN stage[p] := 92; stage[p+1] := b; INC(p, 2)
+            ELSE stage[p] := b; INC(p) END
+          END;
+          stage[p] := 34; INC(p);
+          IF key THEN stage[p] := 58; INC(p); stack[w.depth-1] := ObjValue ELSE Accept(w, stack) END;
+          w.pending := p; w.cursor := 0
+        END
+      END
+    END
+  END
+RETURN status END StringToken;
+
+PROCEDURE ValidNumber(data: ARRAY OF BYTE; start, count: INTEGER): BOOLEAN;
+VAR i, state, b: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := 0; state := 0; ok := count > 0;
+  WHILE ok & (i < count) DO
+    b := data[start+i];
+    IF (state = 0) & (b = 45) THEN state := 1
+    ELSIF ((state = 0) OR (state = 1)) & (b = 48) THEN state := 2
+    ELSIF ((state = 0) OR (state = 1)) & (b >= 49) & (b <= 57) THEN state := 3
+    ELSIF ((state = 3) OR (state = 5) OR (state = 8)) & (b >= 48) & (b <= 57) THEN state := state
+    ELSIF ((state = 2) OR (state = 3)) & (b = 46) THEN state := 4
+    ELSIF (state = 4) & (b >= 48) & (b <= 57) THEN state := 5
+    ELSIF ((state = 2) OR (state = 3) OR (state = 5)) & ((b = 101) OR (b = 69)) THEN state := 6
+    ELSIF (state = 6) & ((b = 43) OR (b = 45)) THEN state := 7
+    ELSIF ((state = 6) OR (state = 7)) & (b >= 48) & (b <= 57) THEN state := 8
+    ELSE ok := FALSE END;
+    INC(i)
+  END;
+  ok := ok & ((state = 2) OR (state = 3) OR (state = 5) OR (state = 8))
+RETURN ok END ValidNumber;
+
+PROCEDURE NumberCore(VAR w: Writer; VAR stack: ARRAY OF INTEGER; data: ARRAY OF BYTE; start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status, prefix, i: INTEGER;
+BEGIN
+  status := Available(w);
+  IF status = Ok THEN
+    IF ~ValidRange(LEN(data), start, count) THEN status := InvalidRange
+    ELSIF count > w.tokenLimit THEN status := TooLarge
+    ELSIF ~CanValue(w, stack) THEN status := InvalidState
+    ELSIF ~ValidNumber(data, start, count) THEN status := Syntax
+    ELSE
+      prefix := Prefix(w, stack);
+      IF (prefix > LEN(stage)) OR (count > LEN(stage)-prefix) THEN status := NoSpace
+      ELSE
+        IF prefix = 1 THEN stage[0] := 44 END;
+        FOR i := 0 TO count-1 DO stage[prefix+i] := data[start+i] END;
+        w.pending := prefix+count; w.cursor := 0; Accept(w, stack)
+      END
+    END
+  END
+RETURN status END NumberCore;
+
+PROCEDURE Literal(VAR w: Writer; VAR stack: ARRAY OF INTEGER; VAR stage: ARRAY OF BYTE; which: INTEGER): INTEGER;
+VAR status, prefix, size, i: INTEGER; b: BYTE;
+BEGIN
+  status := Available(w);
+  IF status = Ok THEN
+    IF ~CanValue(w, stack) THEN status := InvalidState
+    ELSE
+      size := 4; IF which = 2 THEN size := 5 END;
+      prefix := Prefix(w, stack);
+      IF (prefix > LEN(stage)) OR (size > LEN(stage)-prefix) THEN status := NoSpace
+      ELSE
+        IF prefix = 1 THEN stage[0] := 44 END;
+        FOR i := 0 TO size-1 DO
+          IF which = 1 THEN
+            CASE i OF 0: b := 116 | 1: b := 114 | 2: b := 117 | 3: b := 101 END
+          ELSIF which = 2 THEN
+            CASE i OF 0: b := 102 | 1: b := 97 | 2: b := 108 | 3: b := 115 | 4: b := 101 END
+          ELSE
+            CASE i OF 0: b := 110 | 1: b := 117 | 2: b := 108 | 3: b := 108 END
+          END;
+          stage[prefix+i] := b
+        END;
+        w.pending := prefix+size; w.cursor := 0; Accept(w, stack)
+      END
+    END
+  END
+RETURN status END Literal;
+
+PROCEDURE StackStatus(VAR w: Writer; VAR stack: ARRAY OF INTEGER; external: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF w.external # external THEN status := InvalidState
+  ELSIF external & (LEN(stack) < w.maxDepth) THEN status := NoSpace
+  ELSE status := Ok END
+RETURN status END StackStatus;
+
+PROCEDURE BeginObject*(VAR w: Writer; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, w.phase, FALSE);
+  IF status = Ok THEN status := Simple(w, w.phase, stage, 123, 1) END
+RETURN status END BeginObject;
+
+PROCEDURE BeginObjectWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, stack, TRUE);
+  IF status = Ok THEN status := Simple(w, stack, stage, 123, 1) END
+RETURN status END BeginObjectWithStack;
+
+PROCEDURE BeginArray*(VAR w: Writer; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, w.phase, FALSE);
+  IF status = Ok THEN status := Simple(w, w.phase, stage, 91, 2) END
+RETURN status END BeginArray;
+
+PROCEDURE BeginArrayWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, stack, TRUE);
+  IF status = Ok THEN status := Simple(w, stack, stage, 91, 2) END
+RETURN status END BeginArrayWithStack;
+
+PROCEDURE EndObject*(VAR w: Writer; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, w.phase, FALSE);
+  IF status = Ok THEN status := Simple(w, w.phase, stage, 125, 3) END
+RETURN status END EndObject;
+
+PROCEDURE EndObjectWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, stack, TRUE);
+  IF status = Ok THEN status := Simple(w, stack, stage, 125, 3) END
+RETURN status END EndObjectWithStack;
+
+PROCEDURE EndArray*(VAR w: Writer; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, w.phase, FALSE);
+  IF status = Ok THEN status := Simple(w, w.phase, stage, 93, 4) END
+RETURN status END EndArray;
+
+PROCEDURE EndArrayWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, stack, TRUE);
+  IF status = Ok THEN status := Simple(w, stack, stage, 93, 4) END
+RETURN status END EndArrayWithStack;
+
+PROCEDURE Key*(VAR w: Writer; data: ARRAY OF BYTE;
+                        start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, w.phase, FALSE);
+  IF status = Ok THEN status := StringToken(w, w.phase, data, start, count, stage, TRUE) END
+RETURN status END Key;
+
+PROCEDURE KeyWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; data: ARRAY OF BYTE;
+                        start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, stack, TRUE);
+  IF status = Ok THEN status := StringToken(w, stack, data, start, count, stage, TRUE) END
+RETURN status END KeyWithStack;
+
+PROCEDURE StringValue*(VAR w: Writer; data: ARRAY OF BYTE;
+                        start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, w.phase, FALSE);
+  IF status = Ok THEN status := StringToken(w, w.phase, data, start, count, stage, FALSE) END
+RETURN status END StringValue;
+
+PROCEDURE StringValueWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; data: ARRAY OF BYTE;
+                        start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, stack, TRUE);
+  IF status = Ok THEN status := StringToken(w, stack, data, start, count, stage, FALSE) END
+RETURN status END StringValueWithStack;
+
+PROCEDURE Number*(VAR w: Writer; data: ARRAY OF BYTE;
+                        start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, w.phase, FALSE);
+  IF status = Ok THEN status := NumberCore(w, w.phase, data, start, count, stage) END
+RETURN status END Number;
+
+PROCEDURE NumberWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; data: ARRAY OF BYTE;
+                        start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, stack, TRUE);
+  IF status = Ok THEN status := NumberCore(w, stack, data, start, count, stage) END
+RETURN status END NumberWithStack;
+
+PROCEDURE BooleanValue*(VAR w: Writer; value: BOOLEAN; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, w.phase, FALSE);
+  IF status = Ok THEN
+    IF value THEN status := Literal(w, w.phase, stage, 1)
+    ELSE status := Literal(w, w.phase, stage, 2) END
+  END
+RETURN status END BooleanValue;
+
+PROCEDURE BooleanValueWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; value: BOOLEAN; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, stack, TRUE);
+  IF status = Ok THEN
+    IF value THEN status := Literal(w, stack, stage, 1)
+    ELSE status := Literal(w, stack, stage, 2) END
+  END
+RETURN status END BooleanValueWithStack;
+
+PROCEDURE NullValue*(VAR w: Writer; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, w.phase, FALSE);
+  IF status = Ok THEN
+    status := Literal(w, w.phase, stage, 3)
+  END
+RETURN status END NullValue;
+
+PROCEDURE NullValueWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StackStatus(w, stack, TRUE);
+  IF status = Ok THEN
+    status := Literal(w, stack, stage, 3)
+  END
+RETURN status END NullValueWithStack;
+
+PROCEDURE Pull*(VAR w: Writer; stage: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~w.active THEN status := InvalidState
+  ELSIF (pos < 0) OR (limit < pos) OR (limit > LEN(dst)) OR (w.pending > LEN(stage)) THEN status := InvalidRange
+  ELSE
+    WHILE (pos < limit) & (w.cursor < w.pending) DO
+      dst[pos] := stage[w.cursor]; INC(pos); INC(w.cursor)
+    END;
+    IF w.cursor = w.pending THEN w.cursor := 0; w.pending := 0; status := Ok ELSE status := WouldBlock END
+  END
+RETURN status END Pull;
+
+PROCEDURE Finish*(w: Writer): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~w.active THEN status := InvalidState
+  ELSIF w.pending # 0 THEN status := Busy
+  ELSIF (w.depth # 0) OR (w.root = 0) THEN status := Incomplete
+  ELSE status := Ok END
+RETURN status END Finish;
+END JSON.Writer.

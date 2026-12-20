@@ -1,0 +1,160 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    {
+      "id": "READ",
+      "statement": "Reads one value from any chunks as events, with exact offsets, decoded text and the number as it was written.",
+      "clients": [
+        "self",
+        "residiuum"
+      ],
+      "faults": [
+        "number-text",
+        "surrogate"
+      ]
+    },
+    {
+      "id": "REJECT",
+      "statement": "Rejects what the standard forbids, names the exact byte, and stays failed.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "array-trailing",
+        "utf8-overlong",
+        "depth",
+        "reader-cap"
+      ]
+    },
+    {
+      "id": "WRITE",
+      "statement": "Builds each token whole or not at all, so an output that is full can be drained and tried again.",
+      "clients": [
+        "self",
+        "residiuum"
+      ],
+      "faults": [
+        "writer-atomic",
+        "writer-order",
+        "writer-cap"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "id": "self",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "residiuum",
+      "package": "tests",
+      "main": "examples/residiuum/Main.ob",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "number-text",
+      "file": "src/JSON.ob",
+      "client": "self",
+      "old": "THEN r.numberState := NumExpSign",
+      "new": "THEN r.numberState := NumExpSign; b := 48",
+      "caught": {
+        "at": "ASSERT((scratch[0] = 45) & (scratch[1] = 49) & (scratch[2] = 46) & (scratch[3] = 50) &"
+      }
+    },
+    {
+      "id": "surrogate",
+      "file": "src/JSON.ob",
+      "client": "self",
+      "old": "(r.highSurrogate-0D800H)*1024",
+      "new": "(r.highSurrogate-0D800H)*512",
+      "caught": {
+        "at": "ASSERT((scratch[0] = 240) & (scratch[1] = 159) & (scratch[2] = 152) & (scratch[3] = 128))"
+      }
+    },
+    {
+      "id": "array-trailing",
+      "file": "src/JSON.ob",
+      "client": "self",
+      "old": "IF b = 44 THEN stack[r.depth-1] := ArrValue",
+      "new": "IF b = 44 THEN stack[r.depth-1] := ArrFirst",
+      "caught": {
+        "at": "ASSERT((J.Next(r, bad, pos, 4, scratch, item) = J.Syntax) & (J.ErrorAt(r) = 3))"
+      }
+    },
+    {
+      "id": "utf8-overlong",
+      "file": "src/JSON.ob",
+      "client": "self",
+      "old": "IF b = 224 THEN r.utfLow := 160",
+      "new": "IF b = 224 THEN r.utfLow := 128",
+      "caught": {
+        "says": "Main.ob:98:"
+      }
+    },
+    {
+      "id": "depth",
+      "file": "src/JSON.ob",
+      "client": "self",
+      "old": "IF r.depth = r.maxDepth THEN",
+      "new": "IF r.depth = MaxDepth THEN",
+      "caught": {
+        "at": "J.TooDeep) & (J.ErrorAt(r) = 1)"
+      }
+    },
+    {
+      "id": "writer-atomic",
+      "file": "src/JSON/Writer.ob",
+      "client": "self",
+      "old": "IF ~fit THEN status := NoSpace",
+      "new": "IF ~fit THEN stage[0] := 0; status := NoSpace",
+      "caught": {
+        "at": "ASSERT((tiny[0] = 77) & (tiny[1] = 78))"
+      }
+    },
+    {
+      "id": "writer-order",
+      "file": "src/JSON/Writer.ob",
+      "client": "self",
+      "old": "ELSIF (kind = 3) & (stack[w.depth-1] # ObjFirst) & (stack[w.depth-1] # ObjAfter) THEN",
+      "new": "ELSIF FALSE THEN",
+      "caught": {
+        "at": "ASSERT(W.EndObject(w, stage) = W.InvalidState)"
+      }
+    },
+    {
+      "id": "reader-cap",
+      "file": "src/JSON.ob",
+      "client": "self",
+      "old": "(depth <= LEN(stack))",
+      "new": "(depth <= MaxDepth)",
+      "caught": {
+        "at": "ASSERT(J.ResetWithStack(r, rs, 1024, 8, 5000)); pos := 0; seen := 0;"
+      }
+    },
+    {
+      "id": "writer-cap",
+      "file": "src/JSON/Writer.ob",
+      "client": "self",
+      "old": "(depth <= LEN(stack))",
+      "new": "(depth <= MaxDepth)",
+      "caught": {
+        "at": "ASSERT(W.InitWithStack(w, ws, 1024, 8))"
+      }
+    }
+  ],
+  "example": {
+    "package": "examples",
+    "main": "examples/Main.ob",
+    "profile": "heap-free"
+  }
+}

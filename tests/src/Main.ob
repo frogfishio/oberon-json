@@ -1,0 +1,299 @@
+MODULE Main;
+IMPORT J := JSON, W := JSON.Writer;
+
+PROCEDURE Check(seen: INTEGER; item: J.Event; scratch: ARRAY OF BYTE);
+BEGIN
+  CASE seen OF
+    0: ASSERT((item.kind = J.StartObject) & (item.offset = 0))
+  | 1: ASSERT((item.kind = J.Key) & (item.offset = 1) & (item.count = 1) & (scratch[0] = 97))
+  | 2: ASSERT((item.kind = J.StringValue) & (item.offset = 5) & (item.count = 4));
+       ASSERT((scratch[0] = 240) & (scratch[1] = 159) & (scratch[2] = 152) & (scratch[3] = 128))
+  | 3: ASSERT((item.kind = J.Key) & (item.offset = 20) & (item.count = 1) & (scratch[0] = 98))
+  | 4: ASSERT((item.kind = J.Number) & (item.offset = 24) & (item.count = 7));
+       ASSERT((scratch[0] = 45) & (scratch[1] = 49) & (scratch[2] = 46) & (scratch[3] = 50) &
+              (scratch[4] = 101) & (scratch[5] = 43) & (scratch[6] = 51))
+  | 5: ASSERT((item.kind = J.EndObject) & (item.offset = 31))
+  ELSE ASSERT(FALSE) END
+END Check;
+
+PROCEDURE Drain(VAR w: W.Writer; stage: ARRAY OF BYTE; VAR wire: ARRAY OF BYTE; VAR used: INTEGER);
+VAR one: ARRAY 1 OF BYTE; pos, code: INTEGER;
+BEGIN
+  pos := 0; ASSERT(W.Pull(w, stage, one, pos, 0) = W.WouldBlock); ASSERT(pos = 0);
+  code := W.WouldBlock;
+  WHILE code = W.WouldBlock DO
+    pos := 0; code := W.Pull(w, stage, one, pos, 1);
+    ASSERT((pos = 1) & (used < LEN(wire))); wire[used] := one[0]; INC(used)
+  END;
+  ASSERT(code = W.Ok)
+END Drain;
+
+PROCEDURE ReadWire(wire: ARRAY OF BYTE; used: INTEGER);
+VAR r: J.Reader; item: J.Event; scratch: ARRAY 32 OF BYTE; one: ARRAY 1 OF BYTE;
+    i, pos, code, seen: INTEGER;
+BEGIN
+  ASSERT(J.Reset(r, 8, 32, 256)); seen := 0;
+  FOR i := 0 TO used-1 DO
+    one[0] := wire[i]; pos := 0; code := J.Next(r, one, pos, 1, scratch, item);
+    WHILE code = J.Ready DO
+      CASE seen OF
+        0: ASSERT(item.kind = J.StartObject)
+      | 1: ASSERT((item.kind = J.Key) & (item.count = 1) & (scratch[0] = 97))
+      | 2: ASSERT((item.kind = J.StringValue) & (item.count = 5) & (scratch[0] = 0) & (scratch[1] = 240) & (scratch[4] = 128))
+      | 3: ASSERT((item.kind = J.Key) & (item.count = 1) & (scratch[0] = 97))
+      | 4: ASSERT(item.kind = J.StartArray)
+      | 5: ASSERT((item.kind = J.BooleanValue) & ~item.boolean)
+      | 6: ASSERT(item.kind = J.NullValue)
+      | 7: ASSERT((item.kind = J.Number) & (item.count = 16) & (scratch[0] = 57) & (scratch[15] = 51))
+      | 8: ASSERT(item.kind = J.EndArray)
+      | 9: ASSERT(item.kind = J.EndObject)
+      ELSE ASSERT(FALSE) END;
+      INC(seen); code := J.Next(r, one, pos, 1, scratch, item)
+    END;
+    ASSERT((code = J.NeedInput) & (pos = 1))
+  END;
+  ASSERT((seen = 10) & (J.Finish(r, scratch, item) = J.End))
+END ReadWire;
+
+PROCEDURE WriterCases;
+VAR w: W.Writer; stage, saved: ARRAY 64 OF BYTE; tiny: ARRAY 2 OF BYTE;
+    payload: ARRAY 16 OF BYTE; wire: ARRAY 128 OF BYTE; used, i: INTEGER;
+BEGIN
+  ASSERT(W.Init(w, 8, 32)); used := 0;
+  ASSERT(W.BeginObject(w, stage) = W.Ok); ASSERT(W.Finish(w) = W.Busy); Drain(w, stage, wire, used);
+  ASSERT(W.Finish(w) = W.Incomplete);
+  payload[0] := 97; tiny[0] := 77; tiny[1] := 78;
+  ASSERT(W.Key(w, payload, 0, 1, tiny) = W.NoSpace);
+  ASSERT((tiny[0] = 77) & (tiny[1] = 78));
+  ASSERT(W.Key(w, payload, 0, 1, stage) = W.Ok); Drain(w, stage, wire, used);
+  saved := stage; ASSERT(W.EndObject(w, stage) = W.InvalidState);
+  FOR i := 0 TO 63 DO ASSERT(stage[i] = saved[i]) END;
+  payload[0] := 0; payload[1] := 240; payload[2] := 159; payload[3] := 152; payload[4] := 128;
+  ASSERT(W.StringValue(w, payload, 0, 5, stage) = W.Ok); Drain(w, stage, wire, used);
+  payload[0] := 97; ASSERT(W.Key(w, payload, 0, 1, stage) = W.Ok); Drain(w, stage, wire, used);
+  ASSERT(W.BeginArray(w, stage) = W.Ok); Drain(w, stage, wire, used);
+  ASSERT(W.BooleanValue(w, FALSE, stage) = W.Ok); Drain(w, stage, wire, used);
+  ASSERT(W.NullValue(w, stage) = W.Ok); Drain(w, stage, wire, used);
+  saved := stage; payload[0] := 48; payload[1] := 49;
+  ASSERT(W.Number(w, payload, 0, 2, stage) = W.Syntax);
+  FOR i := 0 TO 63 DO ASSERT(stage[i] = saved[i]) END;
+  payload[0] := 57; payload[1] := 48; payload[2] := 48; payload[3] := 55;
+  payload[4] := 49; payload[5] := 57; payload[6] := 57; payload[7] := 50;
+  payload[8] := 53; payload[9] := 52; payload[10] := 55; payload[11] := 52;
+  payload[12] := 48; payload[13] := 57; payload[14] := 57; payload[15] := 51;
+  ASSERT(W.Number(w, payload, 0, 16, stage) = W.Ok); Drain(w, stage, wire, used);
+  ASSERT(W.EndArray(w, stage) = W.Ok); Drain(w, stage, wire, used);
+  ASSERT(W.EndObject(w, stage) = W.Ok); Drain(w, stage, wire, used);
+  ASSERT(W.Finish(w) = W.Ok); ReadWire(wire, used)
+END WriterCases;
+
+PROCEDURE ReaderEdges;
+VAR r: J.Reader; item: J.Event; data: ARRAY 8 OF BYTE; scratch: ARRAY 8 OF BYTE;
+    pos, code: INTEGER;
+BEGIN
+  data[0] := 34; data[1] := 192; pos := 0; ASSERT(J.Reset(r, 4, 8, 20));
+  ASSERT((J.Next(r, data, pos, 2, scratch, item) = J.BadUTF8) & (J.ErrorAt(r) = 1));
+  ASSERT((J.Next(r, data, pos, 2, scratch, item) = J.BadUTF8) & (J.ErrorAt(r) = 1));
+  data[1] := 224; data[2] := 128; pos := 0; ASSERT(J.Reset(r, 4, 8, 20));
+  ASSERT((J.Next(r, data, pos, 3, scratch, item) = J.BadUTF8) & (J.ErrorAt(r) = 2));
+  data[1] := 237; data[2] := 160; pos := 0; ASSERT(J.Reset(r, 4, 8, 20));
+  ASSERT((J.Next(r, data, pos, 3, scratch, item) = J.BadUTF8) & (J.ErrorAt(r) = 2));
+  data[1] := 244; data[2] := 144; pos := 0; ASSERT(J.Reset(r, 4, 8, 20));
+  ASSERT((J.Next(r, data, pos, 3, scratch, item) = J.BadUTF8) & (J.ErrorAt(r) = 2));
+  data[1] := 240; data[2] := 159; data[3] := 152; data[4] := 128; data[5] := 34;
+  pos := 0; ASSERT(J.Reset(r, 4, 8, 20));
+  ASSERT(J.Next(r, data, pos, 6, scratch, item) = J.Ready);
+  ASSERT((item.kind = J.StringValue) & (item.count = 4) & (scratch[0] = 240) & (scratch[3] = 128));
+  ASSERT(J.Finish(r, scratch, item) = J.End);
+  data[0] := 34; data[1] := 92; data[2] := 117; data[3] := 48;
+  data[4] := 48; data[5] := 48; data[6] := 48; data[7] := 34; pos := 0;
+  ASSERT(J.Reset(r, 4, 8, 20)); ASSERT(J.Next(r, data, pos, 8, scratch, item) = J.Ready);
+  ASSERT((item.count = 1) & (scratch[0] = 0)); ASSERT(J.Finish(r, scratch, item) = J.End);
+  data[0] := 34; data[1] := 92; data[2] := 117; data[3] := 68;
+  data[4] := 67; data[5] := 48; data[6] := 48; data[7] := 34; pos := 0;
+  ASSERT(J.Reset(r, 4, 8, 20));
+  ASSERT((J.Next(r, data, pos, 8, scratch, item) = J.Syntax) & (J.ErrorAt(r) = 6));
+  data[0] := 48; data[1] := 32; data[2] := 48; pos := 0; ASSERT(J.Reset(r, 4, 8, 20));
+  ASSERT(J.Next(r, data, pos, 3, scratch, item) = J.Ready);
+  ASSERT((J.Next(r, data, pos, 3, scratch, item) = J.Syntax) & (J.ErrorAt(r) = 2));
+  data[2] := 49; pos := 2; ASSERT(J.Reset(r, 4, 8, 20)); ASSERT(~J.Reset(r, 65, 8, 20));
+  ASSERT(J.Next(r, data, pos, 3, scratch, item) = J.NeedInput);
+  ASSERT((J.Finish(r, scratch, item) = J.Ready) & (item.offset = 0) & (scratch[0] = 49));
+  ASSERT(J.Finish(r, scratch, item) = J.End);
+  data[0] := 49; data[1] := 50; pos := 0; ASSERT(J.Reset(r, 4, 8, 1));
+  ASSERT((J.Next(r, data, pos, 2, scratch, item) = J.TooLarge) & (J.ErrorAt(r) = 1) & (pos = 1));
+  data[0] := 34; data[1] := 97; data[2] := 98; pos := 0; ASSERT(J.Reset(r, 4, 1, 20));
+  code := J.Next(r, data, pos, 3, scratch, item);
+  ASSERT((code = J.TooLarge) & (J.ErrorAt(r) = 2));
+  ASSERT(J.Next(r, data, pos, 3, scratch, item) = J.TooLarge)
+END ReaderEdges;
+
+PROCEDURE DeepCases;
+VAR r, r2: J.Reader; w, w2: W.Writer; item: J.Event;
+    rs, rs2, ws, ws2: ARRAY 1100 OF INTEGER; short: ARRAY 1 OF INTEGER;
+    stage: ARRAY 16 OF BYTE; tiny, one: ARRAY 1 OF BYTE; key, scratch: ARRAY 8 OF BYTE;
+    wire, expected: ARRAY 5000 OF BYTE; i, n, used, pos, code, seen: INTEGER;
+BEGIN
+  key[0] := 97;
+  (* Alternate object and array frames; independently construct the expected bytes. *)
+  n := 0; used := 0;
+  ASSERT(W.InitWithStack(w, ws, 1024, 8));
+  FOR i := 0 TO 1023 DO
+    IF i MOD 2 = 0 THEN
+      ASSERT(W.BeginObjectWithStack(w, ws, stage) = W.Ok); Drain(w, stage, wire, used);
+      expected[n] := 123; INC(n);
+      ASSERT(W.KeyWithStack(w, ws, key, 0, 1, stage) = W.Ok); Drain(w, stage, wire, used);
+      expected[n] := 34; expected[n+1] := 97; expected[n+2] := 34; expected[n+3] := 58; INC(n, 4)
+    ELSE
+      ASSERT(W.BeginArrayWithStack(w, ws, stage) = W.Ok); Drain(w, stage, wire, used);
+      expected[n] := 91; INC(n)
+    END
+  END;
+  tiny[0] := 77;
+  ASSERT(W.NullValueWithStack(w, ws, tiny) = W.NoSpace); ASSERT(tiny[0] = 77);
+  ASSERT(W.BeginArrayWithStack(w, ws, stage) = W.TooDeep);
+  ASSERT(W.NullValueWithStack(w, ws, stage) = W.Ok); Drain(w, stage, wire, used);
+  expected[n] := 110; expected[n+1] := 117; expected[n+2] := 108; expected[n+3] := 108; INC(n, 4);
+  ASSERT(W.StringValueWithStack(w, ws, key, 0, 1, stage) = W.Ok); Drain(w, stage, wire, used);
+  expected[n] := 44; expected[n+1] := 34; expected[n+2] := 97; expected[n+3] := 34; INC(n, 4);
+  ASSERT(W.BooleanValueWithStack(w, ws, TRUE, stage) = W.Ok); Drain(w, stage, wire, used);
+  expected[n] := 44; expected[n+1] := 116; expected[n+2] := 114; expected[n+3] := 117; expected[n+4] := 101; INC(n, 5);
+  key[0] := 49; ASSERT(W.NumberWithStack(w, ws, key, 0, 1, stage) = W.Ok); Drain(w, stage, wire, used);
+  expected[n] := 44; expected[n+1] := 49; INC(n, 2);
+  FOR i := 1023 TO 0 BY -1 DO
+    IF i MOD 2 = 0 THEN
+      ASSERT(W.EndObjectWithStack(w, ws, stage) = W.Ok); expected[n] := 125
+    ELSE ASSERT(W.EndArrayWithStack(w, ws, stage) = W.Ok); expected[n] := 93 END;
+    INC(n); Drain(w, stage, wire, used)
+  END;
+  ASSERT((W.Finish(w) = W.Ok) & (used = n));
+  FOR i := 0 TO n-1 DO ASSERT(wire[i] = expected[i]) END;
+  ASSERT(J.ResetWithStack(r, rs, 1024, 8, 5000)); pos := 0; seen := 0;
+  code := J.NextWithStack(r, rs, wire, pos, used, scratch, item);
+  WHILE code = J.Ready DO INC(seen); code := J.NextWithStack(r, rs, wire, pos, used, scratch, item) END;
+  ASSERT((code = J.NeedInput) & (pos = used) & (seen = 2564));
+  ASSERT(J.FinishWithStack(r, rs, scratch, item) = J.End);
+  ASSERT(J.ResetWithStack(r, rs, 1024, 8, 5000)); seen := 0;
+  FOR i := 0 TO used-1 DO
+    one[0] := wire[i]; pos := 0;
+    code := J.NextWithStack(r, rs, one, pos, 1, scratch, item);
+    WHILE code = J.Ready DO INC(seen); code := J.NextWithStack(r, rs, one, pos, 1, scratch, item) END;
+    ASSERT((code = J.NeedInput) & (pos = 1))
+  END;
+  ASSERT((seen = 2564) & (J.FinishWithStack(r, rs, scratch, item) = J.End));
+  ASSERT(J.ResetWithStack(r, rs, 0, 8, 100));
+  ASSERT(~J.ResetWithStack(r, rs, -1, 8, 100));
+  ASSERT(~J.ResetWithStack(r, rs, 1, -1, 100));
+  ASSERT(~J.ResetWithStack(r, rs, 1, 8, -1));
+  one[0] := 91; pos := 0;
+  ASSERT((J.NextWithStack(r, rs, one, pos, 1, scratch, item) = J.TooDeep) & (J.ErrorAt(r) = 0));
+  ASSERT(J.NextWithStack(r, rs, one, pos, 1, scratch, item) = J.TooDeep);
+  ASSERT(W.InitWithStack(w, ws, 0, 8)); ASSERT(~W.InitWithStack(w, ws, -1, 8));
+  ASSERT(~W.InitWithStack(w, ws, 1, -1)); ASSERT(W.BeginArrayWithStack(w, ws, stage) = W.TooDeep);
+  ASSERT(W.NullValueWithStack(w, ws, stage) = W.Ok); used := 0; Drain(w, stage, wire, used);
+  ASSERT(W.Finish(w) = W.Ok);
+  (* Legacy storage accepts 64 frames and rejects the 65th; external storage accepts 65. *)
+  FOR i := 0 TO 64 DO wire[i] := 91 END;
+  ASSERT(J.Reset(r, 64, 8, 100)); pos := 0;
+  FOR i := 0 TO 63 DO ASSERT(J.Next(r, wire, pos, 65, scratch, item) = J.Ready) END;
+  ASSERT(J.Next(r, wire, pos, 65, scratch, item) = J.TooDeep);
+  ASSERT(J.ResetWithStack(r, rs, 65, 8, 100)); pos := 0;
+  FOR i := 0 TO 64 DO ASSERT(J.NextWithStack(r, rs, wire, pos, 65, scratch, item) = J.Ready) END;
+  ASSERT(W.Init(w, 64, 8)); used := 0;
+  FOR i := 0 TO 63 DO ASSERT(W.BeginArray(w, stage) = W.Ok); Drain(w, stage, expected, used) END;
+  ASSERT(W.BeginArray(w, stage) = W.TooDeep);
+  ASSERT(W.InitWithStack(w, ws, 65, 8)); used := 0;
+  FOR i := 0 TO 64 DO ASSERT(W.BeginArrayWithStack(w, ws, stage) = W.Ok); Drain(w, stage, expected, used) END;
+  ASSERT(W.BeginArrayWithStack(w, ws, stage) = W.TooDeep);
+  (* Interleave independent states and check invalid calls do not consume input or output. *)
+  ASSERT(J.ResetWithStack(r, rs, 65, 8, 5000));
+  ASSERT(J.ResetWithStack(r2, rs2, 64, 8, 5000));
+  ASSERT(~J.ResetWithStack(r, short, 65, 8, 5000));
+  pos := 0; ASSERT(J.Next(r, wire, pos, used, scratch, item) = J.InvalidState); ASSERT(pos = 0);
+  ASSERT(J.NextWithStack(r, short, wire, pos, used, scratch, item) = J.ShortBuffer); ASSERT(pos = 0);
+  ASSERT(J.NextWithStack(r, rs, wire, pos, used, scratch, item) = J.Ready);
+  pos := 0; ASSERT(J.NextWithStack(r2, rs2, wire, pos, used, scratch, item) = J.Ready);
+  ASSERT(W.InitWithStack(w, ws, 65, 8)); ASSERT(W.InitWithStack(w2, ws2, 64, 8));
+  ASSERT(~W.InitWithStack(w, short, 65, 8)); stage[0] := 77;
+  ASSERT(W.BeginArray(w, stage) = W.InvalidState); ASSERT(stage[0] = 77);
+  ASSERT(W.BeginArrayWithStack(w, short, stage) = W.NoSpace); ASSERT(stage[0] = 77);
+  ASSERT(W.BeginArrayWithStack(w, ws, stage) = W.Ok); used := 0; Drain(w, stage, wire, used);
+  ASSERT(W.BeginArrayWithStack(w2, ws2, stage) = W.Ok); used := 0; Drain(w2, stage, wire, used)
+END DeepCases;
+
+PROCEDURE main(): INTEGER;
+VAR data: ARRAY 32 OF BYTE; chunk: ARRAY 1 OF BYTE; bad: ARRAY 4 OF BYTE; scratch: ARRAY 16 OF BYTE; tiny: ARRAY 1 OF BYTE;
+    r: J.Reader; item: J.Event; pos, split, pass, limit, status, seen: INTEGER;
+BEGIN
+  data[0] := 123;
+  data[1] := 34;
+  data[2] := 97;
+  data[3] := 34;
+  data[4] := 58;
+  data[5] := 34;
+  data[6] := 92;
+  data[7] := 117;
+  data[8] := 68;
+  data[9] := 56;
+  data[10] := 51;
+  data[11] := 68;
+  data[12] := 92;
+  data[13] := 117;
+  data[14] := 68;
+  data[15] := 69;
+  data[16] := 48;
+  data[17] := 48;
+  data[18] := 34;
+  data[19] := 44;
+  data[20] := 34;
+  data[21] := 98;
+  data[22] := 34;
+  data[23] := 58;
+  data[24] := 45;
+  data[25] := 49;
+  data[26] := 46;
+  data[27] := 50;
+  data[28] := 101;
+  data[29] := 43;
+  data[30] := 51;
+  data[31] := 125;
+  FOR split := 0 TO 32 DO
+    ASSERT(J.Reset(r, 8, 16, 32)); pos := 0; seen := 0;
+    FOR pass := 0 TO 1 DO
+      IF pass = 0 THEN limit := split ELSE limit := 32 END;
+      status := J.Next(r, data, pos, limit, scratch, item);
+      WHILE status = J.Ready DO Check(seen, item, scratch); INC(seen); status := J.Next(r, data, pos, limit, scratch, item) END;
+      ASSERT((status = J.NeedInput) & (pos = limit))
+    END;
+    ASSERT((seen = 6) & (J.Finish(r, scratch, item) = J.End))
+  END;
+  ASSERT(J.Reset(r, 8, 16, 32)); seen := 0;
+  FOR limit := 0 TO 31 DO
+    chunk[0] := data[limit]; pos := 0;
+    status := J.Next(r, chunk, pos, 1, scratch, item);
+    WHILE status = J.Ready DO Check(seen, item, scratch); INC(seen); status := J.Next(r, chunk, pos, 1, scratch, item) END;
+    ASSERT((status = J.NeedInput) & (pos = 1))
+  END;
+  ASSERT((seen = 6) & (J.Finish(r, scratch, item) = J.End));
+  bad[0] := 91; bad[1] := 49; bad[2] := 44; bad[3] := 93; pos := 0;
+  ASSERT(J.Reset(r, 8, 16, 32)); ASSERT(J.Next(r, bad, pos, 4, scratch, item) = J.Ready);
+  ASSERT(J.Next(r, bad, pos, 4, scratch, item) = J.Ready);
+  ASSERT((J.Next(r, bad, pos, 4, scratch, item) = J.Syntax) & (J.ErrorAt(r) = 3));
+  bad[0] := 34; bad[1] := 92; bad[2] := 113; pos := 0; ASSERT(J.Reset(r, 8, 16, 32));
+  ASSERT((J.Next(r, bad, pos, 3, scratch, item) = J.Syntax) & (J.ErrorAt(r) = 2));
+  bad[0] := 48; bad[1] := 49; pos := 0; ASSERT(J.Reset(r, 8, 16, 32));
+  ASSERT((J.Next(r, bad, pos, 2, scratch, item) = J.Syntax) & (J.ErrorAt(r) = 1));
+  bad[0] := 34; bad[1] := 10; pos := 0; ASSERT(J.Reset(r, 8, 16, 32));
+  ASSERT((J.Next(r, bad, pos, 2, scratch, item) = J.Syntax) & (J.ErrorAt(r) = 1));
+  bad[0] := 34; bad[1] := 226; bad[2] := 130; pos := 0; ASSERT(J.Reset(r, 8, 16, 32));
+  ASSERT(J.Next(r, bad, pos, 3, scratch, item) = J.NeedInput);
+  ASSERT((J.Finish(r, scratch, item) = J.Truncated) & (J.ErrorAt(r) = 3));
+  bad[0] := 91; bad[1] := 91; pos := 0; ASSERT(J.Reset(r, 1, 16, 32));
+  ASSERT(J.Next(r, bad, pos, 2, scratch, item) = J.Ready);
+  ASSERT((J.Next(r, bad, pos, 2, scratch, item) = J.TooDeep) & (J.ErrorAt(r) = 1));
+  pos := 0; ASSERT(J.Reset(r, 8, 16, 32));
+  ASSERT((J.Next(r, bad, pos, 2, tiny, item) = J.ShortBuffer) & (pos = 0));
+  ASSERT((J.Next(r, bad, pos, 5, scratch, item) = J.InvalidRange) & (pos = 0));
+  ReaderEdges; WriterCases; DeepCases
+RETURN 0 END main;
+END Main.

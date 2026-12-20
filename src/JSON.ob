@@ -1,0 +1,318 @@
+MODULE JSON;
+IMPORT UTF8 := Text.UTF8;
+
+CONST
+  Ready* = 0; NeedInput* = 1; End* = 2; InvalidRange* = 3; ShortBuffer* = 4;
+  Syntax* = 5; BadUTF8* = 6; TooDeep* = 7; TooLarge* = 8; Truncated* = 9; InvalidState* = 10;
+  StartObject* = 1; EndObject* = 2; StartArray* = 3; EndArray* = 4;
+  Key* = 5; StringValue* = 6; Number* = 7; BooleanValue* = 8; NullValue* = 9;
+  MaxDepth* = 64;
+  ObjFirst = 1; ObjKey = 2; ObjColon = 3; ObjValue = 4; ObjAfter = 5;
+  ArrFirst = 6; ArrValue = 7; ArrAfter = 8;
+  Normal = 0; StringMode = 1; EscapeMode = 2; UnicodeMode = 3; LowSlash = 4; LowU = 5; NumberMode = 6; LiteralMode = 7;
+  NumSign = 1; NumZero = 2; NumInt = 3; NumDot = 4; NumFrac = 5; NumExp = 6; NumExpSign = 7; NumExpDigits = 8;
+
+TYPE
+  Event* = RECORD kind*, offset*, count*: INTEGER; boolean*: BOOLEAN END;
+  Reader* = RECORD
+    active, done, external: BOOLEAN;
+    maxDepth, tokenLimit, inputLimit, offset, first, used, depth, root: INTEGER;
+    phase: ARRAY MaxDepth OF INTEGER;
+    mode, stringKind, numberState, literalKind, literalIndex: INTEGER;
+    unicodeDigits, unicodeValue, highSurrogate, utfNeed, utfLow, utfHigh: INTEGER;
+    failure, at: INTEGER
+  END;
+
+PROCEDURE Reset*(VAR r: Reader; depth, tokenBytes, inputBytes: INTEGER): BOOLEAN;
+VAR fresh: Reader; ok: BOOLEAN;
+BEGIN
+  ok := (depth >= 0) & (depth <= MaxDepth) & (tokenBytes >= 0) & (inputBytes >= 0);
+  IF ok THEN
+    r := fresh; r.active := TRUE; r.maxDepth := depth; r.tokenLimit := tokenBytes; r.inputLimit := inputBytes; r.at := -1
+  END
+RETURN ok END Reset;
+PROCEDURE ResetWithStack*(VAR r: Reader; VAR stack: ARRAY OF INTEGER; depth, tokenBytes, inputBytes: INTEGER): BOOLEAN;
+VAR fresh: Reader; ok: BOOLEAN;
+BEGIN
+  ok := (depth >= 0) & (depth <= LEN(stack)) & (tokenBytes >= 0) & (inputBytes >= 0);
+  IF ok THEN
+    r := fresh; r.active := TRUE; r.external := TRUE; r.maxDepth := depth;
+    r.tokenLimit := tokenBytes; r.inputLimit := inputBytes; r.at := -1
+  END
+RETURN ok END ResetWithStack;
+PROCEDURE ErrorAt*(r: Reader): INTEGER; RETURN r.at END ErrorAt;
+
+PROCEDURE Fail(VAR r: Reader; status, at: INTEGER);
+BEGIN r.failure := status; r.at := at END Fail;
+
+PROCEDURE Emit(VAR r: Reader; VAR item: Event; kind, offset, count: INTEGER; flag: BOOLEAN);
+VAR e: Event;
+BEGIN e.kind := kind; e.offset := offset; e.count := count; e.boolean := flag; item := e END Emit;
+
+PROCEDURE Store(VAR r: Reader; VAR scratch: ARRAY OF BYTE; b: BYTE);
+BEGIN
+  IF r.used >= r.tokenLimit THEN Fail(r, TooLarge, r.offset-1)
+  ELSE scratch[r.used] := b; INC(r.used) END
+END Store;
+
+PROCEDURE Scalar(VAR r: Reader; VAR scratch: ARRAY OF BYTE; scalar: INTEGER);
+VAR width, code: INTEGER;
+BEGIN
+  width := UTF8.Width(scalar);
+  IF width < 0 THEN Fail(r, Syntax, r.offset-1)
+  ELSIF width > r.tokenLimit-r.used THEN Fail(r, TooLarge, r.offset-1)
+  ELSE code := UTF8.Encode(scratch, r.used, scalar); ASSERT(code = UTF8.Ok) END
+END Scalar;
+
+PROCEDURE Hex(b: BYTE): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF (b >= 48) & (b <= 57) THEN n := b-48
+  ELSIF (b >= 65) & (b <= 70) THEN n := b-55
+  ELSIF (b >= 97) & (b <= 102) THEN n := b-87 ELSE n := -1 END
+RETURN n END Hex;
+
+PROCEDURE White(b: BYTE): BOOLEAN; RETURN (b = 32) OR (b = 9) OR (b = 10) OR (b = 13) END White;
+PROCEDURE Delimiter(b: BYTE): BOOLEAN; RETURN White(b) OR (b = 44) OR (b = 93) OR (b = 125) END Delimiter;
+PROCEDURE NumberDone(state: INTEGER): BOOLEAN;
+RETURN (state = NumZero) OR (state = NumInt) OR (state = NumFrac) OR (state = NumExpDigits) END NumberDone;
+
+PROCEDURE Accept(VAR r: Reader; VAR stack: ARRAY OF INTEGER);
+BEGIN
+  IF r.depth = 0 THEN r.root := 1
+  ELSIF stack[r.depth-1] = ObjValue THEN stack[r.depth-1] := ObjAfter
+  ELSE stack[r.depth-1] := ArrAfter END
+END Accept;
+
+PROCEDURE ReadyValue(VAR r: Reader; VAR item: Event; kind: INTEGER; flag: BOOLEAN);
+BEGIN Emit(r, item, kind, r.first, r.used, flag); r.mode := Normal; r.used := 0 END ReadyValue;
+
+PROCEDURE AdvanceNumber(VAR r: Reader; VAR scratch: ARRAY OF BYTE; b: BYTE);
+VAR state: INTEGER;
+BEGIN
+  state := r.numberState;
+  IF (state = NumSign) & (b = 48) THEN r.numberState := NumZero
+  ELSIF (state = NumSign) & (b >= 49) & (b <= 57) THEN r.numberState := NumInt
+  ELSIF ((state = NumInt) OR (state = NumFrac) OR (state = NumExpDigits)) & (b >= 48) & (b <= 57) THEN r.numberState := state
+  ELSIF ((state = NumZero) OR (state = NumInt)) & (b = 46) THEN r.numberState := NumDot
+  ELSIF (state = NumDot) & (b >= 48) & (b <= 57) THEN r.numberState := NumFrac
+  ELSIF ((state = NumZero) OR (state = NumInt) OR (state = NumFrac)) & ((b = 101) OR (b = 69)) THEN r.numberState := NumExp
+  ELSIF (state = NumExp) & ((b = 43) OR (b = 45)) THEN r.numberState := NumExpSign
+  ELSIF ((state = NumExp) OR (state = NumExpSign)) & (b >= 48) & (b <= 57) THEN r.numberState := NumExpDigits
+  ELSE Fail(r, Syntax, r.offset-1) END;
+  IF r.failure = 0 THEN Store(r, scratch, b) END
+END AdvanceNumber;
+
+PROCEDURE LiteralByte(kind, index: INTEGER): INTEGER;
+VAR b: INTEGER;
+BEGIN
+  b := -1;
+  IF kind = 1 THEN
+    CASE index OF 0: b := 116 | 1: b := 114 | 2: b := 117 | 3: b := 101 ELSE b := -1 END
+  ELSIF kind = 2 THEN
+    CASE index OF 0: b := 102 | 1: b := 97 | 2: b := 108 | 3: b := 115 | 4: b := 101 ELSE b := -1 END
+  ELSE
+    CASE index OF 0: b := 110 | 1: b := 117 | 2: b := 108 | 3: b := 108 ELSE b := -1 END
+  END
+RETURN b END LiteralByte;
+
+PROCEDURE StringByte(VAR r: Reader; VAR stack: ARRAY OF INTEGER; VAR scratch: ARRAY OF BYTE; VAR item: Event; b: BYTE): INTEGER;
+VAR status, n, scalar: INTEGER;
+BEGIN
+  status := NeedInput;
+  IF r.mode = StringMode THEN
+    IF r.utfNeed > 0 THEN
+      IF (b < r.utfLow) OR (b > r.utfHigh) THEN Fail(r, BadUTF8, r.offset-1)
+      ELSE Store(r, scratch, b); DEC(r.utfNeed); r.utfLow := 128; r.utfHigh := 191 END
+    ELSIF b = 34 THEN
+      IF r.stringKind = Key THEN stack[r.depth-1] := ObjColon END;
+      ReadyValue(r, item, r.stringKind, FALSE); status := Ready
+    ELSIF b = 92 THEN r.mode := EscapeMode
+    ELSIF b < 32 THEN Fail(r, Syntax, r.offset-1)
+    ELSIF b < 128 THEN Store(r, scratch, b)
+    ELSE
+      r.utfLow := 128; r.utfHigh := 191;
+      IF (b >= 194) & (b <= 223) THEN r.utfNeed := 1
+      ELSIF (b >= 224) & (b <= 239) THEN
+        r.utfNeed := 2;
+        IF b = 224 THEN r.utfLow := 160 ELSIF b = 237 THEN r.utfHigh := 159 END
+      ELSIF (b >= 240) & (b <= 244) THEN
+        r.utfNeed := 3;
+        IF b = 240 THEN r.utfLow := 144 ELSIF b = 244 THEN r.utfHigh := 143 END
+      ELSE Fail(r, BadUTF8, r.offset-1) END;
+      IF r.failure = 0 THEN Store(r, scratch, b) END
+    END
+  ELSIF r.mode = EscapeMode THEN
+    r.mode := StringMode;
+    IF (b = 34) OR (b = 92) OR (b = 47) THEN Store(r, scratch, b)
+    ELSIF b = 98 THEN Store(r, scratch, 8)
+    ELSIF b = 102 THEN Store(r, scratch, 12)
+    ELSIF b = 110 THEN Store(r, scratch, 10)
+    ELSIF b = 114 THEN Store(r, scratch, 13)
+    ELSIF b = 116 THEN Store(r, scratch, 9)
+    ELSIF b = 117 THEN r.mode := UnicodeMode; r.unicodeDigits := 0; r.unicodeValue := 0
+    ELSE Fail(r, Syntax, r.offset-1) END
+  ELSIF r.mode = LowSlash THEN
+    IF b = 92 THEN r.mode := LowU ELSE Fail(r, Syntax, r.offset-1) END
+  ELSIF r.mode = LowU THEN
+    IF b = 117 THEN r.mode := UnicodeMode; r.unicodeDigits := 0; r.unicodeValue := 0
+    ELSE Fail(r, Syntax, r.offset-1) END
+  ELSE
+    n := Hex(b);
+    IF n < 0 THEN Fail(r, Syntax, r.offset-1)
+    ELSE
+      r.unicodeValue := r.unicodeValue*16+n; INC(r.unicodeDigits);
+      IF r.unicodeDigits = 4 THEN
+        scalar := r.unicodeValue;
+        IF r.highSurrogate # 0 THEN
+          IF (scalar < 0DC00H) OR (scalar > 0DFFFH) THEN Fail(r, Syntax, r.offset-1)
+          ELSE
+            scalar := 10000H + (r.highSurrogate-0D800H)*1024 + scalar-0DC00H;
+            r.highSurrogate := 0; Scalar(r, scratch, scalar); r.mode := StringMode
+          END
+        ELSIF (scalar >= 0D800H) & (scalar <= 0DBFFH) THEN r.highSurrogate := scalar; r.mode := LowSlash
+        ELSIF (scalar >= 0DC00H) & (scalar <= 0DFFFH) THEN Fail(r, Syntax, r.offset-1)
+        ELSE Scalar(r, scratch, scalar); r.mode := StringMode END
+      END
+    END
+  END;
+  IF r.failure # 0 THEN status := r.failure END
+RETURN status END StringByte;
+
+PROCEDURE ValueStart(VAR r: Reader; VAR stack: ARRAY OF INTEGER; VAR scratch: ARRAY OF BYTE; VAR item: Event; b: BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := NeedInput; r.first := r.offset-1; r.used := 0;
+  IF (b = 123) OR (b = 91) THEN
+    IF r.depth = r.maxDepth THEN Fail(r, TooDeep, r.offset-1)
+    ELSE
+      Accept(r, stack);
+      IF b = 123 THEN stack[r.depth] := ObjFirst; Emit(r, item, StartObject, r.first, 0, FALSE)
+      ELSE stack[r.depth] := ArrFirst; Emit(r, item, StartArray, r.first, 0, FALSE) END;
+      INC(r.depth); status := Ready
+    END
+  ELSIF b = 34 THEN Accept(r, stack); r.stringKind := StringValue; r.mode := StringMode; r.utfNeed := 0; r.highSurrogate := 0
+  ELSIF (b = 45) OR ((b >= 48) & (b <= 57)) THEN
+    Accept(r, stack); r.mode := NumberMode;
+    IF b = 45 THEN r.numberState := NumSign ELSIF b = 48 THEN r.numberState := NumZero ELSE r.numberState := NumInt END;
+    Store(r, scratch, b)
+  ELSIF (b = 116) OR (b = 102) OR (b = 110) THEN
+    Accept(r, stack); r.mode := LiteralMode; r.literalIndex := 1;
+    IF b = 116 THEN r.literalKind := 1 ELSIF b = 102 THEN r.literalKind := 2 ELSE r.literalKind := 3 END
+  ELSE Fail(r, Syntax, r.offset-1) END;
+  IF r.failure # 0 THEN status := r.failure END
+RETURN status END ValueStart;
+
+PROCEDURE Structural(VAR r: Reader; VAR stack: ARRAY OF INTEGER; VAR scratch: ARRAY OF BYTE; VAR item: Event; b: BYTE): INTEGER;
+VAR status, phase: INTEGER;
+BEGIN
+  status := NeedInput; phase := 0;
+  IF r.depth > 0 THEN phase := stack[r.depth-1] END;
+  IF White(b) THEN status := NeedInput
+  ELSIF (phase = ObjFirst) OR (phase = ObjKey) THEN
+    IF (b = 125) & (phase = ObjFirst) THEN
+      DEC(r.depth); Emit(r, item, EndObject, r.offset-1, 0, FALSE); status := Ready
+    ELSIF b = 34 THEN
+      r.first := r.offset-1; r.used := 0; r.stringKind := Key; r.mode := StringMode; r.utfNeed := 0; r.highSurrogate := 0
+    ELSE Fail(r, Syntax, r.offset-1) END
+  ELSIF phase = ObjColon THEN
+    IF b = 58 THEN stack[r.depth-1] := ObjValue ELSE Fail(r, Syntax, r.offset-1) END
+  ELSIF phase = ObjAfter THEN
+    IF b = 44 THEN stack[r.depth-1] := ObjKey
+    ELSIF b = 125 THEN DEC(r.depth); Emit(r, item, EndObject, r.offset-1, 0, FALSE); status := Ready
+    ELSE Fail(r, Syntax, r.offset-1) END
+  ELSIF phase = ArrAfter THEN
+    IF b = 44 THEN stack[r.depth-1] := ArrValue
+    ELSIF b = 93 THEN DEC(r.depth); Emit(r, item, EndArray, r.offset-1, 0, FALSE); status := Ready
+    ELSE Fail(r, Syntax, r.offset-1) END
+  ELSIF (phase = ArrFirst) & (b = 93) THEN
+    DEC(r.depth); Emit(r, item, EndArray, r.offset-1, 0, FALSE); status := Ready
+  ELSIF (r.depth = 0) & (r.root # 0) THEN Fail(r, Syntax, r.offset-1)
+  ELSE status := ValueStart(r, stack, scratch, item, b) END;
+  IF r.failure # 0 THEN status := r.failure END
+RETURN status END Structural;
+
+PROCEDURE NextCore(VAR r: Reader; VAR stack: ARRAY OF INTEGER; src: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER;
+                VAR scratch: ARRAY OF BYTE; VAR item: Event): INTEGER;
+VAR status: INTEGER; b: BYTE;
+BEGIN
+  IF ~r.active THEN status := InvalidState
+  ELSIF r.failure # 0 THEN status := r.failure
+  ELSIF (pos < 0) OR (limit < pos) OR (limit > LEN(src)) THEN status := InvalidRange
+  ELSIF r.done THEN IF pos = limit THEN status := End ELSE status := InvalidState END
+  ELSIF LEN(scratch) < r.tokenLimit THEN status := ShortBuffer
+  ELSE
+    status := NeedInput;
+    WHILE (pos < limit) & (status = NeedInput) DO
+      b := src[pos];
+      IF (r.mode = NumberMode) & Delimiter(b) & NumberDone(r.numberState) THEN
+        ReadyValue(r, item, Number, FALSE); status := Ready
+      ELSIF r.offset = r.inputLimit THEN Fail(r, TooLarge, r.offset); status := r.failure
+      ELSE
+        INC(pos); INC(r.offset);
+        IF r.mode = Normal THEN status := Structural(r, stack, scratch, item, b)
+        ELSIF r.mode = NumberMode THEN AdvanceNumber(r, scratch, b)
+        ELSIF r.mode = LiteralMode THEN
+          IF b # LiteralByte(r.literalKind, r.literalIndex) THEN Fail(r, Syntax, r.offset-1)
+          ELSE
+            INC(r.literalIndex);
+            IF LiteralByte(r.literalKind, r.literalIndex) = -1 THEN
+              IF r.literalKind = 3 THEN ReadyValue(r, item, NullValue, FALSE)
+              ELSE ReadyValue(r, item, BooleanValue, r.literalKind = 1) END;
+              status := Ready
+            END
+          END
+        ELSE status := StringByte(r, stack, scratch, item, b) END;
+        IF r.failure # 0 THEN status := r.failure END
+      END
+    END
+  END
+RETURN status END NextCore;
+
+PROCEDURE FinishCore(VAR r: Reader; VAR scratch: ARRAY OF BYTE; VAR item: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~r.active THEN status := InvalidState
+  ELSIF r.failure # 0 THEN status := r.failure
+  ELSIF r.done THEN status := End
+  ELSIF LEN(scratch) < r.tokenLimit THEN status := ShortBuffer
+  ELSIF (r.mode = NumberMode) & NumberDone(r.numberState) THEN
+    ReadyValue(r, item, Number, FALSE); status := Ready
+  ELSIF (r.mode # Normal) OR (r.depth # 0) OR (r.root = 0) THEN
+    Fail(r, Truncated, r.offset); status := r.failure
+  ELSE r.done := TRUE; status := End END
+RETURN status END FinishCore;
+PROCEDURE Next*(VAR r: Reader; src: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER;
+                VAR scratch: ARRAY OF BYTE; VAR item: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF r.external THEN status := InvalidState
+  ELSE status := NextCore(r, r.phase, src, pos, limit, scratch, item) END
+RETURN status END Next;
+
+PROCEDURE NextWithStack*(VAR r: Reader; VAR stack: ARRAY OF INTEGER; src: ARRAY OF BYTE;
+                         VAR pos: INTEGER; limit: INTEGER; VAR scratch: ARRAY OF BYTE; VAR item: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~r.external THEN status := InvalidState
+  ELSIF r.failure # 0 THEN status := r.failure
+  ELSIF LEN(stack) < r.maxDepth THEN status := ShortBuffer
+  ELSE status := NextCore(r, stack, src, pos, limit, scratch, item) END
+RETURN status END NextWithStack;
+
+PROCEDURE Finish*(VAR r: Reader; VAR scratch: ARRAY OF BYTE; VAR item: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF r.external THEN status := InvalidState
+  ELSE status := FinishCore(r, scratch, item) END
+RETURN status END Finish;
+
+PROCEDURE FinishWithStack*(VAR r: Reader; VAR stack: ARRAY OF INTEGER; VAR scratch: ARRAY OF BYTE; VAR item: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~r.external THEN status := InvalidState
+  ELSIF r.failure # 0 THEN status := r.failure
+  ELSIF LEN(stack) < r.maxDepth THEN status := ShortBuffer
+  ELSE status := FinishCore(r, scratch, item) END
+RETURN status END FinishWithStack;
+END JSON.

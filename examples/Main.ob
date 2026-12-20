@@ -1,0 +1,96 @@
+MODULE Main;
+IMPORT J := JSON, W := JSON.Writer;
+
+PROCEDURE Deep();
+VAR writer: W.Writer; reader: J.Reader; event: J.Event;
+    writeStack, readStack: ARRAY 65 OF INTEGER;
+    stage, scratch: ARRAY 1 OF BYTE; wire: ARRAY 130 OF BYTE;
+    i, pos, status, seen: INTEGER;
+BEGIN
+  ASSERT(W.InitWithStack(writer, writeStack, 65, 1)); pos := 0;
+  FOR i := 0 TO 64 DO
+    ASSERT(W.BeginArrayWithStack(writer, writeStack, stage) = W.Ok);
+    ASSERT(W.Pull(writer, stage, wire, pos, LEN(wire)) = W.Ok)
+  END;
+  FOR i := 0 TO 64 DO
+    ASSERT(W.EndArrayWithStack(writer, writeStack, stage) = W.Ok);
+    ASSERT(W.Pull(writer, stage, wire, pos, LEN(wire)) = W.Ok)
+  END;
+  ASSERT(W.Finish(writer) = W.Ok); ASSERT(pos = LEN(wire));
+  ASSERT(J.ResetWithStack(reader, readStack, 65, 1, LEN(wire)));
+  pos := 0; seen := 0;
+  REPEAT
+    status := J.NextWithStack(reader, readStack, wire, pos, LEN(wire), scratch, event);
+    IF status = J.Ready THEN
+      IF seen < 65 THEN ASSERT(event.kind = J.StartArray)
+      ELSE ASSERT(event.kind = J.EndArray) END;
+      INC(seen)
+    END
+  UNTIL status # J.Ready;
+  ASSERT((status = J.NeedInput) & (seen = 130));
+  ASSERT(J.FinishWithStack(reader, readStack, scratch, event) = J.End)
+END Deep;
+
+PROCEDURE main(): INTEGER;
+VAR reader: J.Reader; event: J.Event; wire: ARRAY 32 OF BYTE;
+    chunk: ARRAY 1 OF BYTE; scratch, saved: ARRAY 16 OF BYTE;
+    i, j, pos, status, seen, n: INTEGER;
+BEGIN
+  Deep();
+  wire[0] := 123;
+  wire[1] := 34;
+  wire[2] := 97;
+  wire[3] := 34;
+  wire[4] := 58;
+  wire[5] := 34;
+  wire[6] := 92;
+  wire[7] := 117;
+  wire[8] := 68;
+  wire[9] := 56;
+  wire[10] := 51;
+  wire[11] := 68;
+  wire[12] := 92;
+  wire[13] := 117;
+  wire[14] := 68;
+  wire[15] := 69;
+  wire[16] := 48;
+  wire[17] := 48;
+  wire[18] := 34;
+  wire[19] := 44;
+  wire[20] := 34;
+  wire[21] := 98;
+  wire[22] := 34;
+  wire[23] := 58;
+  wire[24] := 45;
+  wire[25] := 49;
+  wire[26] := 46;
+  wire[27] := 50;
+  wire[28] := 101;
+  wire[29] := 43;
+  wire[30] := 51;
+  wire[31] := 125;
+  ASSERT(J.Reset(reader, 4, 16, 128)); seen := 0; n := 0;
+  FOR i := 0 TO LEN(wire)-1 DO
+    chunk[0] := wire[i]; pos := 0;
+    status := J.Next(reader, chunk, pos, 1, scratch, event);
+    WHILE status = J.Ready DO
+      CASE seen OF
+        0: ASSERT((event.kind = J.StartObject) & (event.offset = 0))
+      | 1: ASSERT((event.kind = J.Key) & (event.offset = 1) & (event.count = 1) & (scratch[0] = 97))
+      | 2: ASSERT((event.kind = J.StringValue) & (event.offset = 5) & (event.count = 4));
+           ASSERT((scratch[0] = 240) & (scratch[1] = 159) & (scratch[2] = 152) & (scratch[3] = 128))
+      | 3: ASSERT((event.kind = J.Key) & (event.offset = 20) & (event.count = 1) & (scratch[0] = 98))
+      | 4: ASSERT((event.kind = J.Number) & (event.offset = 24) & (event.count = 7));
+           n := event.count; FOR j := 0 TO n-1 DO saved[j] := scratch[j] END
+      | 5: ASSERT((event.kind = J.EndObject) & (event.offset = 31))
+      END;
+      INC(seen); status := J.Next(reader, chunk, pos, 1, scratch, event)
+    END;
+    ASSERT((status = J.NeedInput) & (pos = 1))
+  END;
+  ASSERT(J.Finish(reader, scratch, event) = J.End); ASSERT(seen = 6);
+  FOR i := 0 TO LEN(scratch)-1 DO scratch[i] := 0 END;
+  ASSERT((n = 7) & (saved[0] = 45) & (saved[1] = 49) & (saved[2] = 46) &
+         (saved[3] = 50) & (saved[4] = 101) & (saved[5] = 43) & (saved[6] = 51));
+RETURN 0 END main;
+END Main.
