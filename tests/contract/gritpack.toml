@@ -1,0 +1,11 @@
+[package]
+name = "json-test-contract"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "The calls that JSON.Document shares with the other libraries for documents."
+files = ["src/**"]
+
+[dependencies]
+"@oberon/json" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

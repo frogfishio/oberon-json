@@ -1,0 +1,141 @@
+(* Is a text JSON, how many values does it have, and where is its first wrong byte? Written after the grammar of RFC 8259 and after what
+   UTF-8 is, each rule as one procedure that calls the others. It uses nothing of the library, so a mistake there is not made here too. *)
+MODULE Judge;
+
+CONST Good* = 0; Wrong* = 1; NotText* = 2;   (* NotText: a string is not UTF-8. *)
+
+VAR verdict*, place*, values*: INTEGER;
+    text: ARRAY 256 OF BYTE; size, p: INTEGER;
+
+(* What is at p, or -1 at the end. *)
+PROCEDURE Now(): INTEGER;
+VAR b: INTEGER;
+BEGIN b := -1; IF p < size THEN b := text[p] END
+RETURN b
+END Now;
+
+(* Only the first one counts. *)
+PROCEDURE Blame(why, at: INTEGER);
+BEGIN IF verdict = Good THEN verdict := why; place := at END
+END Blame;
+
+PROCEDURE Want(b: INTEGER);
+BEGIN IF Now() = b THEN INC(p) ELSE Blame(Wrong, p) END
+END Want;
+
+PROCEDURE Between(low, high: INTEGER): BOOLEAN;
+RETURN (Now() >= low) & (Now() <= high)
+END Between;
+
+(* ws = *( %x20 / %x09 / %x0A / %x0D ) *)
+PROCEDURE Blanks;
+BEGIN WHILE (Now() = 20H) OR (Now() = 9H) OR (Now() = 0AH) OR (Now() = 0DH) DO INC(p) END
+END Blanks;
+
+PROCEDURE Word(s: STRING);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(s) - 1 DO IF verdict = Good THEN Want(ORD(s[i])) END END
+END Word;
+
+PROCEDURE Digits;
+BEGIN IF ~Between(30H, 39H) THEN Blame(Wrong, p) END; WHILE Between(30H, 39H) DO INC(p) END
+END Digits;
+
+(* number = [ minus ] int [ frac ] [ exp ] *)
+PROCEDURE Number;
+BEGIN
+  IF Now() = ORD("-") THEN INC(p) END;
+  IF Now() = ORD("0") THEN INC(p) ELSE Digits END;
+  IF (verdict = Good) & (Now() = ORD(".")) THEN INC(p); Digits END;
+  IF (verdict = Good) & ((Now() = ORD("e")) OR (Now() = ORD("E"))) THEN INC(p); IF (Now() = ORD("+")) OR (Now() = ORD("-")) THEN INC(p) END; Digits END
+END Number;
+
+(* 4HEXDIG *)
+PROCEDURE Unit(): INTEGER;
+VAR i, n: INTEGER;
+BEGIN
+  n := 0;
+  FOR i := 1 TO 4 DO
+    IF Between(30H, 39H) THEN n := 16 * n + Now() - 30H; INC(p) ELSIF Between(41H, 46H) THEN n := 16 * n + Now() - 37H; INC(p)
+    ELSIF Between(61H, 66H) THEN n := 16 * n + Now() - 57H; INC(p) ELSE Blame(Wrong, p) END
+  END
+RETURN n
+END Unit;
+
+(* A character that is not ASCII. After each byte it is known between which two numbers it lies, and one of them must be a character. *)
+PROCEDURE Character;
+VAR more, n, least, low, high: INTEGER; whole: BOOLEAN;
+BEGIN
+  n := Now(); more := 0; least := 0; whole := FALSE;
+  IF n DIV 32 = 6 THEN more := 1; n := n MOD 32; least := 80H ELSIF n DIV 16 = 14 THEN more := 2; n := n MOD 16; least := 800H
+  ELSIF n DIV 8 = 30 THEN more := 3; n := n MOD 8; least := 10000H ELSE Blame(NotText, p) END;
+  WHILE (verdict = Good) & ~whole DO
+    low := LSL(n, 6 * more); high := low + LSL(1, 6 * more) - 1;
+    IF (high < least) OR (low > 10FFFFH) OR (low >= 0D800H) & (high <= 0DFFFH) THEN Blame(NotText, p)
+    ELSE
+      INC(p); whole := more = 0;
+      IF whole THEN (* nothing *) ELSIF p = size THEN Blame(Wrong, p) ELSIF Now() DIV 64 # 2 THEN Blame(NotText, p) ELSE n := 64 * n + Now() MOD 64; DEC(more) END
+    END
+  END
+END Character;
+
+(* string = quotation-mark *char quotation-mark *)
+PROCEDURE Text;
+VAR unit: INTEGER;
+BEGIN
+  Want(22H);
+  WHILE (verdict = Good) & (Now() # 22H) DO
+    IF Now() < 20H THEN Blame(Wrong, p)                            (* also the end *)
+    ELSIF Now() >= 80H THEN Character
+    ELSIF Now() # 5CH THEN INC(p)
+    ELSE
+      INC(p);
+      CASE Now() OF
+        22H, 5CH, 2FH, 62H, 66H, 6EH, 72H, 74H: INC(p)
+      | 75H:
+        INC(p); unit := Unit();
+        IF unit DIV 400H = 37H THEN Blame(Wrong, p - 1)            (* the second half alone *)
+        ELSIF unit DIV 400H = 36H THEN
+          IF verdict = Good THEN Want(5CH) END; IF verdict = Good THEN Want(75H) END;
+          IF verdict = Good THEN unit := Unit(); IF unit DIV 400H # 37H THEN Blame(Wrong, p - 1) END END
+        END
+      ELSE Blame(Wrong, p) END
+    END
+  END;
+  IF verdict = Good THEN INC(p) END
+END Text;
+
+(* value = false / null / true / object / array / number / string, and here with the blanks around it *)
+PROCEDURE Value;
+VAR more: BOOLEAN;
+BEGIN
+  Blanks; INC(values); more := TRUE;
+  CASE Now() OF
+    22H: Text
+  | 74H: Word("true") | 66H: Word("false") | 6EH: Word("null")
+  | 5BH:
+    INC(p); Blanks;
+    IF Now() # ORD("]") THEN WHILE more & (verdict = Good) DO Value; more := (verdict = Good) & (Now() = ORD(",")); IF more THEN INC(p) END END END;
+    IF verdict = Good THEN Want(ORD("]")) END
+  | 7BH:
+    INC(p); Blanks;
+    IF Now() # ORD("}") THEN
+      WHILE more & (verdict = Good) DO
+        Blanks; Text; IF verdict = Good THEN Blanks; Want(ORD(":")) END; IF verdict = Good THEN Value END;
+        more := (verdict = Good) & (Now() = ORD(",")); IF more THEN INC(p) END
+      END
+    END;
+    IF verdict = Good THEN Want(ORD("}")) END
+  ELSE Number END;
+  IF verdict = Good THEN Blanks END
+END Value;
+
+(* Sets verdict, place (of the first wrong byte, or the size if the text ends too early) and values. *)
+PROCEDURE Ask*(data: ARRAY OF BYTE; count: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO count - 1 DO text[i] := data[i] END; size := count; p := 0; verdict := Good; place := -1; values := 0;
+  IF (size > 2) & (text[0] = 0EFH) & (text[1] = 0BBH) & (text[2] = 0BFH) THEN p := 3 END;
+  Value; IF (verdict = Good) & (p < size) THEN Blame(Wrong, p) END
+END Ask;
+END Judge.

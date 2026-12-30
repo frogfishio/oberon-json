@@ -1,0 +1,204 @@
+MODULE JSON;
+(* The writer. Each call first finds out whether it belongs here and how many bytes it needs, and only then changes anything. *)
+IMPORT Bytes, Digits := Text.Format, Real := Text.Real, UTF8 := Text.UTF8;
+
+(* May a value or a key come here, and is there room for size bytes and a comma? Then the comma is written. *)
+PROCEDURE Admit(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; key: BOOLEAN; size: INTEGER): INTEGER;
+VAR status: INTEGER; comma: BOOLEAN;
+BEGIN
+  status := Ok; comma := w.next = AtComma;
+  IF (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
+  ELSIF comma THEN IF IsMap(w.stack, w.depth - 1) # key THEN status := InvalidState END
+  ELSIF key # (w.next = AtFirstKey) THEN status := InvalidState
+  ELSIF w.next = AtEnd THEN status := InvalidState END;
+  IF (status = Ok) & (size > LEN(dst) - used - ORD(comma)) THEN status := NoSpace END;
+  IF (status = Ok) & comma THEN dst[used] := ORD(","); INC(used) END
+RETURN status
+END Admit;
+
+(* A value is written. *)
+PROCEDURE Written(VAR w: Writer);
+BEGIN IF w.depth = 0 THEN w.next := AtEnd ELSE w.next := AtComma END
+END Written;
+
+(** Forget everything and start with a new value. A new Writer does not need it. *)
+PROCEDURE ResetWriter*(VAR w: Writer);
+BEGIN w.next := AtValue; w.depth := 0
+END ResetWriter;
+
+PROCEDURE Begin(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; map: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF w.depth = MaxDepth THEN status := TooDeep
+  ELSE
+    status := Admit(w, dst, used, FALSE, 1);
+    IF status = Ok THEN
+      SetMap(w.stack, w.depth, map); INC(w.depth);
+      IF map THEN dst[used] := ORD("{"); w.next := AtFirstKey ELSE dst[used] := ORD("["); w.next := AtFirst END;
+      INC(used)
+    END
+  END
+RETURN status
+END Begin;
+
+PROCEDURE Shut(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; map: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok;
+  IF (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
+  ELSIF (w.depth = 0) OR (w.next = AtValue) THEN status := InvalidState
+  ELSIF IsMap(w.stack, w.depth - 1) # map THEN status := InvalidState
+  ELSIF used = LEN(dst) THEN status := NoSpace
+  ELSE IF map THEN dst[used] := ORD("}") ELSE dst[used] := ORD("]") END; INC(used); DEC(w.depth); Written(w) END
+RETURN status
+END Shut;
+
+(** Begin an object. Until `EndMap`, each value needs a `WriteKey` before it. TooDeep if MaxDepth are open. *)
+PROCEDURE BeginMap*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+RETURN Begin(w, dst, used, TRUE)
+END BeginMap;
+
+(** End the object that began last. *)
+PROCEDURE EndMap*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+RETURN Shut(w, dst, used, TRUE)
+END EndMap;
+
+(** Begin an array. What you write until `EndArray` goes into it. TooDeep if MaxDepth are open. *)
+PROCEDURE BeginArray*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+RETURN Begin(w, dst, used, FALSE)
+END BeginArray;
+
+(** End the array that began last. *)
+PROCEDURE EndArray*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+RETURN Shut(w, dst, used, FALSE)
+END EndArray;
+
+(* ---- Strings ---- *)
+
+PROCEDURE InRange(part: Bytes.Range; size: INTEGER): BOOLEAN;
+RETURN (part.start >= 0) & (part.count >= 0) & (part.start <= size) & (part.count <= size - part.start)
+END InRange;
+
+(* The letter after the backslash, or 0 for a control character that has none, or -1 for a byte that needs no escape. *)
+PROCEDURE EscapeOf(b: INTEGER): INTEGER;
+VAR letter: INTEGER;
+BEGIN
+  letter := -1;
+  IF b < 32 THEN
+    CASE b OF 8: letter := ORD("b") | 9: letter := ORD("t") | 10: letter := ORD("n") | 12: letter := ORD("f") | 13: letter := ORD("r")
+    ELSE letter := 0 END
+  ELSIF (b = 34) OR (b = 92) THEN letter := b END
+RETURN letter
+END EscapeOf;
+
+PROCEDURE Hex(n: INTEGER): INTEGER;
+BEGIN IF n > 9 THEN INC(n, 39) END   (* LIMITS.md#fixed-by-the-standard *)
+RETURN n + 48
+END Hex;
+
+PROCEDURE WriteString(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range; key: BOOLEAN): INTEGER;
+VAR status, i, b, letter, size, room, at: INTEGER;
+
+  PROCEDURE Put(b: INTEGER);
+  BEGIN dst[used] := b; INC(used)
+  END Put;
+
+BEGIN
+  IF ~InRange(part, LEN(src)) THEN status := InvalidRange
+  ELSIF UTF8.Validate(src, part, at) # UTF8.Ok THEN status := InvalidUTF8
+  ELSE
+    size := 2 + ORD(key); room := LEN(dst); i := part.start;
+    WHILE (i < part.start + part.count) & (size <= room) DO        (* so size cannot grow beyond an INTEGER *)
+      letter := EscapeOf(src[i]); INC(i); IF letter < 0 THEN INC(size) ELSIF letter = 0 THEN INC(size, 6) ELSE INC(size, 2) END
+    END;
+    status := Admit(w, dst, used, key, size);
+    IF status = Ok THEN
+      Put(34);
+      FOR i := part.start TO part.start + part.count - 1 DO
+        b := src[i]; letter := EscapeOf(b);
+        IF letter < 0 THEN Put(b)
+        ELSE Put(92); IF letter > 0 THEN Put(letter) ELSE Put(ORD("u")); Put(48); Put(48); Put(Hex(b DIV 16)); Put(Hex(b MOD 16)) END END
+      END;
+      Put(34); IF key THEN Put(ORD(":")); w.next := AtValue ELSE Written(w) END
+    END
+  END
+RETURN status
+END WriteString;
+
+(** Write the bytes src[part] as a key of the object that is open. The next value belongs to it. InvalidUTF8 if they are not UTF-8.
+    `src` must be another array than `dst`. Nobody notices here that a key is there twice. *)
+PROCEDURE WriteKey*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+RETURN WriteString(w, dst, used, src, part, TRUE)
+END WriteKey;
+
+(** Write the bytes src[part] as a string, with quotes and the escapes that it needs. InvalidUTF8 if they are not UTF-8. `src` must be
+    another array than `dst`. *)
+PROCEDURE WriteText*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+RETURN WriteString(w, dst, used, src, part, FALSE)
+END WriteText;
+
+(* ---- Other values ---- *)
+
+(* src[part] as it is. *)
+PROCEDURE WriteToken(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status, i: INTEGER;
+BEGIN
+  status := Admit(w, dst, used, FALSE, part.count);
+  IF status = Ok THEN FOR i := 0 TO part.count - 1 DO dst[used + i] := src[part.start + i] END; INC(used, part.count); Written(w) END
+RETURN status
+END WriteToken;
+
+(** Write the characters src[part] as a number, exactly as they are, such as 1.10 or 30 digits. Syntax if they are not a number of JSON.
+    `src` must be another array than `dst`. *)
+PROCEDURE WriteNumber*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status, i, state: INTEGER;
+BEGIN
+  IF ~InRange(part, LEN(src)) THEN status := InvalidRange
+  ELSE
+    state := 0; i := 0; WHILE (i < part.count) & ((i = 0) OR (state # 0)) DO state := NextPart(state, src[part.start + i]); INC(i) END;
+    IF IsNumber(state) THEN status := WriteToken(w, dst, used, src, part) ELSE status := Syntax END
+  END
+RETURN status
+END WriteNumber;
+
+(** Write an integer. *)
+PROCEDURE WriteInt*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: INTEGER): INTEGER;
+VAR digits: ARRAY Digits.IntegerMaxBytes OF BYTE; part: Bytes.Range;
+BEGIN part.start := 0; part.count := Digits.IntegerBaseBytes(digits, value, 10)
+RETURN WriteToken(w, dst, used, digits, part)
+END WriteInt;
+
+(** Write the shortest number that reads back as the same REAL. It always has a point or an exponent: 1.0. InvalidValue for NaN and
+    infinity. *)
+PROCEDURE WriteReal*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: REAL): INTEGER;
+VAR digits: ARRAY Real.MaxBytes OF BYTE; part: Bytes.Range; status: INTEGER;
+BEGIN
+  part.start := 0; part.count := Real.FormatBytes(digits, value);
+  IF part.count < 0 THEN status := InvalidValue ELSE status := WriteToken(w, dst, used, digits, part) END
+RETURN status
+END WriteReal;
+
+PROCEDURE WriteWord(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; word: INTEGER): INTEGER;
+VAR letters: ARRAY 5 OF BYTE; part: Bytes.Range; i: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  part.start := 0; part.count := 4 + ORD(word = 1); FOR i := 0 TO part.count - 1 DO letters[i] := LetterOf(word, i) END
+RETURN WriteToken(w, dst, used, letters, part)
+END WriteWord;
+
+(** Write true or false. *)
+PROCEDURE WriteBool*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: BOOLEAN): INTEGER;
+RETURN WriteWord(w, dst, used, ORD(~value))
+END WriteBool;
+
+(** Write null. *)
+PROCEDURE WriteNull*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+RETURN WriteWord(w, dst, used, 2)
+END WriteNull;
+
+(** Ok if the value is whole: something was written, and every array and object has its end. Otherwise InvalidState. It writes nothing. *)
+PROCEDURE Finish*(w: Writer): INTEGER;
+VAR status: INTEGER;
+BEGIN status := InvalidState; IF w.next = AtEnd THEN status := Ok END
+RETURN status
+END Finish;
+END JSON.

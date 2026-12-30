@@ -1,0 +1,25 @@
+MODULE Main;
+(* Add an event to a log with one JSON value on each line. *)
+IMPORT JSON := JSON.Document, Lines := JSON.Sequence, Console := IO.Console, Text;
+
+PROCEDURE main(): INTEGER;
+VAR w: Lines.Writer; r: Lines.Reader; b: JSON.Builder; doc: JSON.Value; err: JSON.Error; count, status, ignored: INTEGER;
+BEGIN
+  count := 0; status := Lines.Create(w, "log.jsonl", err);      (* the old file is there until Finish *)
+  IF status = JSON.Ok THEN
+    status := Lines.Open(r, "log.jsonl", err);
+    IF status = JSON.FileMissing THEN status := JSON.Ok         (* the first run *)
+    ELSIF status = JSON.Ok THEN
+      WHILE (status = JSON.Ok) & Lines.Next(r, doc, err) DO status := Lines.AddValue(w, doc, err); INC(count) END;
+      Lines.Close(r); status := err.code                        (* Ok: the old file ended after a whole value *)
+    END
+  END;
+  IF status # JSON.Ok THEN Lines.Cancel(w)                      (* the old file stays as it was *)
+  ELSE
+    JSON.BeginMap(b); JSON.PutInt(b, "id", count); JSON.PutText(b, "event", "login"); JSON.EndMap(b);
+    status := Lines.Add(w, b, err); status := Lines.Finish(w, err)    (* Finish also gives an earlier failure *)
+  END;
+  IF status = JSON.Ok THEN ignored := Console.PrintLine("events: " + Text.FromInt(count + 1)) ELSE ignored := Console.PrintLine(JSON.Explain(err)) END
+RETURN status
+END main;
+END Main.

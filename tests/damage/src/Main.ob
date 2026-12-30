@@ -1,0 +1,72 @@
+(* Small documents cut at every byte, and with every byte in the place of each, before each, and with each taken out. What is JSON, where
+   it is wrong and how many values it has is asked of Judge.ob, which shares nothing with the library. Nothing may trap, and what is
+   accepted reads back the same. *)
+MODULE Main;
+IMPORT Judge, Console := IO.Console, J := JSON, JSON := JSON.Document, Bytes, Managed := Bytes.Managed, Text;
+
+VAR accepted, refused: INTEGER;
+
+(* What the event reader says must be what Judge says, to the byte. *)
+PROCEDURE Events(data: ARRAY OF BYTE; size: INTEGER);
+VAR r: J.Reader; e: J.Event; limits: J.Limits; scratch: ARRAY 256 OF BYTE; live: Bytes.Range; status, values: INTEGER;
+BEGIN
+  J.Defaults(limits); ASSERT(J.Reset(r, limits)); live.start := 0; live.count := size; values := 0;
+  REPEAT status := J.Next(r, scratch, data, live, TRUE, e); IF (status = J.Ready) & (e.kind # J.Key) & (e.kind # J.MapEnd) & (e.kind # J.ArrayEnd) THEN INC(values) END UNTIL status # J.Ready;
+  CASE Judge.verdict OF
+    Judge.Good: ASSERT((status = J.End) & (values = Judge.values))
+  | Judge.NotText: ASSERT((status = J.InvalidUTF8) & (J.ErrorAt(r) = Judge.place))
+  | Judge.Wrong: ASSERT((status = J.Syntax) OR (status = J.Trailing) OR ((status = J.Truncated) OR (status = J.Empty)) & (Judge.place = size)); ASSERT(J.ErrorAt(r) = Judge.place)
+  END
+END Events;
+
+PROCEDURE Walk(v: JSON.Value; VAR count: INTEGER);
+VAR item: JSON.Value; i: INTEGER; s: STRING;
+BEGIN
+  i := 0; INC(count); IF JSON.Count(v) = 0 THEN s := JSON.TextOr(v, "", "") + (JSON.Key(v) + JSON.Path(v)) END;
+  WHILE JSON.Next(v, i, item) DO Walk(item, count) END
+END Walk;
+
+PROCEDURE Try(data: ARRAY OF BYTE; size: INTEGER);
+VAR whole, out: BYTES; doc, again: JSON.Value; err, none: JSON.Error; status, at, a, b: INTEGER;
+BEGIN
+  ASSERT(Managed.Freeze(data, size, whole) = Managed.Ok); Judge.Ask(data, size); at := Judge.place; Events(data, size);
+  status := JSON.ParseBytes(whole, doc, err); ASSERT(status = err.code);
+  IF status = JSON.Ok THEN
+    INC(accepted); ASSERT(Judge.verdict = Judge.Good);
+    out := JSON.FormatBytes(doc, 0); ASSERT(JSON.ParseBytes(out, again, none) = JSON.Ok); ASSERT(JSON.FormatBytes(again, 0) = out);
+    a := 0; b := 0; Walk(doc, a); Walk(again, b); ASSERT((a = b) & (a = Judge.values))
+  ELSE
+    INC(refused); ASSERT(JSON.Kind(doc) = JSON.None); ASSERT((err.offset >= 0) & (err.offset <= size) & (err.line >= 1) & (err.column >= 1));
+    IF status # JSON.Duplicate THEN
+      (* A byte outside a string that is not UTF-8 has a status of its own in a document. *)
+      ASSERT((Judge.verdict = Judge.NotText) & (status = JSON.InvalidUTF8) OR (Judge.verdict = Judge.Wrong) & ((status = JSON.Syntax) OR (status = JSON.InvalidUTF8) & (at < size) & (data[at] >= 128)));
+      ASSERT((err.offset = at) OR (at = size) & (err.offset < at)); ASSERT(err.cut = (at = size))
+    END
+  END
+END Try;
+
+PROCEDURE All(text: STRING);
+VAR data, more: ARRAY 256 OF BYTE; whole: BYTES; size, i, old, k: INTEGER;
+BEGIN
+  whole := Text.Encode(text); data := whole; size := LEN(whole);
+  FOR i := 0 TO size DO Try(data, i) END;
+  FOR i := 0 TO size - 1 DO
+    old := data[i];
+    FOR k := 0 TO 255 DO data[i] := k; Try(data, size) END;
+    data[i] := old; more := data;
+    FOR k := i TO size - 1 DO more[k + 1] := data[k] END; FOR k := 0 TO 255 DO more[i] := k; Try(more, size + 1) END;
+    FOR k := i TO size - 2 DO more[k] := data[k + 1] END; Try(more, size - 1)
+  END
+END All;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  accepted := 0; refused := 0;
+  All("{\"a\":[1,-2.5e+3,true,null],\"b\":{\"c\":\"x\"}}"); All(" [\"\\ud83d\\ude00\\n\\\\\", \"é€\u{1f600}\", {}]\n");
+  All("{\"a\":0,\"b\":false,\"\\u0063\":[[]]}"); All("-10.25E-7"); All("\"\\u0000\\u20ac\"");
+  All("\u{feff}[1]");
+  ASSERT((accepted > 2000) & (refused > 30000));
+  ASSERT(Console.PrintLine("all checks passed") = 0)
+RETURN 0
+END main;
+END Main.

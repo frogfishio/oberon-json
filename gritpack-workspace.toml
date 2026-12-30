@@ -1,0 +1,79 @@
+schema = 2
+
+[resolution]
+workspace = "prefer-compatible"
+
+[[members]]
+path = "."
+adapter = "native"
+role = "publishable"
+
+[[members]]
+path = "examples"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/core"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/contract"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/document"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/oracle"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/damage"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/large"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/service"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/logins"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/events"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/readme"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/sequence"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/sequence"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/small"
+adapter = "native"
+role = "tooling"

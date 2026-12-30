@@ -1,0 +1,304 @@
+(* Values one after the other, in bytes and in files: how many there are, where a wrong one is in the whole file, which end it is, and that
+   nothing depends on where the file is cut into pieces. All files are in the folder where the test runs. *)
+MODULE Main;
+IMPORT Managed := Bytes.Managed, D := JSON.Document, JSON := JSON.Document, S := JSON.Sequence, Folders := IO.Directories, Files := IO.Files, Console := IO.Console, IO, Text;
+
+CONST Name = "values.jsonl"; Most = 8; Largest = 9223372036854775807; Window = 65536;
+
+VAR plain: ARRAY Most OF STRING; count: INTEGER;   (* What the file has. *)
+    seen: STRING;                                      (* What ReadOn read. *)
+
+PROCEDURE Told(got, want: STRING);
+BEGIN IF got # want THEN ASSERT(Console.ErrorLine(" got  " + got + "\n want " + want) = 0) END; ASSERT(got = want)
+END Told;
+
+PROCEDURE Put(text: STRING);
+VAR report: Files.Report;
+BEGIN ASSERT(Files.Replace(Name, Text.Encode(text), report) = IO.Ok)
+END Put;
+
+PROCEDURE Held(): STRING;
+VAR report: Files.Report; text: STRING;
+BEGIN ASSERT(Files.ReadText(Name, 100000000, text, report) = IO.Ok)
+RETURN text
+END Held;
+
+PROCEDURE Times(s: STRING; n: INTEGER): STRING;
+VAR all: STRING;
+BEGIN WHILE n > 0 DO IF ODD(n) THEN all := all + s END; s := s + s; n := n DIV 2 END
+RETURN all
+END Times;
+
+(* Read the file. Its first values must be those of plain. How many it has. *)
+PROCEDURE Count(limits: D.Limits; VAR err: D.Error): INTEGER;
+VAR r: S.Reader; v, old: D.Value; again: D.Error; n: INTEGER;
+BEGIN
+  n := 0; ASSERT((S.OpenWithin(r, Name, limits, err) = D.Ok) & (err.code = D.Ok) & (err.name = Name) & (S.Line(r) = 0));
+  WHILE S.Next(r, v, err) DO ASSERT((err.code = D.Ok) & (err.name = Name) & (n < count)); Told(D.Format(v), plain[n]); old := v; INC(n) END;
+  ASSERT(D.Format(v) = D.Format(old));
+  ASSERT(~S.Next(r, v, again)); Told(D.Explain(again), D.Explain(err)); ASSERT((again.offset = err.offset) & (again.cut = err.cut) & (again.code = err.code));
+  S.Close(r)
+RETURN n
+END Count;
+
+PROCEDURE Lines;
+CONST All = "{\"a\":[1,\"x\"]}\n[]\r\n \"é\\\"[{\\u00e9\" \n\n{}\"b\"[ \"]\" , { \"c\":\n null } ]\ttrue\n0 null\n";
+VAR limits: D.Limits; err: D.Error; whole, s, ends: STRING; k, n, at, size: INTEGER; ending: ARRAY 9 OF INTEGER; v: D.Value; data: BYTES;
+BEGIN
+  D.Defaults(limits); count := 8; plain[0] := "{\"a\":[1,\"x\"]}"; plain[1] := "[]"; plain[2] := "\"é\\\"[{é\""; plain[3] := "{}"; plain[4] := "\"b\"";
+  plain[5] := "[\"]\",{\"c\":null}]"; plain[6] := "true"; plain[7] := "0";
+  (* In bytes. *)
+  whole := All; ASSERT(Text.Substr(whole, 0, LEN(whole) - 5, s)); data := Text.Encode(s); at := 0; n := 0;
+  WHILE at < LEN(data) DO ASSERT((D.ParseNext(data, at, v, err) = D.Ok) & (err.code = D.Ok)); Told(D.Format(v), plain[n]); INC(n) END; ASSERT((n = 8) & (at = LEN(data)));
+  ASSERT((D.Parse("7", v, err) = D.Ok) & (D.ParseNext(data, at, v, err) = D.Syntax) & err.cut & (at = LEN(data)) & (err.offset = at) & (D.Format(v) = "7"));
+  Told(D.Explain(err), "line 7, column 3: expected a value, but there is nothing here");
+  at := -1; ASSERT((D.ParseNext(data, at, v, err) = D.InvalidRange) & (at = -1)); at := LEN(data) + 1; ASSERT(D.ParseNext(data, at, v, err) = D.InvalidRange);
+  at := 0; limits.entries := 0; ASSERT((D.ParseNextWithin(data, limits, at, v, err) = D.InvalidRange) & (at = 0)); D.Defaults(limits);
+  (* In a file that ends after each of its characters. A value is there once its last character is. *)
+  Put(s); ASSERT((Count(limits, err) = 8) & (err.code = D.Ok) & ~err.cut);
+  ending[0] := 13; ending[1] := 16; ending[2] := 32; ending[3] := 37; ending[4] := 40; ending[5] := 64; ending[6] := 69; ending[7] := 71; ending[8] := Largest; size := LEN(s); n := 0;
+  FOR k := 0 TO size DO
+    WHILE ending[n] <= k DO INC(n) END; ASSERT(Text.Substr(s, 0, k, ends)); Put(ends); at := Count(limits, err);
+    IF at # n THEN Told(ends, Text.FromInt(at) + " and not " + Text.FromInt(n)) END;
+    IF err.code # D.Ok THEN ASSERT((err.code = D.Syntax) & err.cut & (err.offset < LEN(Text.Encode(ends))) & (err.line >= 1)) END;
+    IF (n > 0) & (ending[n - 1] = k) OR (k = 0) THEN ASSERT(err.code = D.Ok) END;
+    IF (n < 8) & (ending[n] = k + 1) & (n # 7) THEN ASSERT(err.cut) END      (* one character less: the value is cut *)
+  END;
+  ASSERT(n = 8)
+END Lines;
+
+(* The place of a wrong value is that in the whole file. *)
+PROCEDURE Places;
+VAR limits: D.Limits;
+
+  PROCEDURE Says(text: STRING; values, code: INTEGER; cut: BOOLEAN; offset: INTEGER; sentence: STRING);
+  VAR err: D.Error; data: BYTES; at, n: INTEGER; v: D.Value; s: STRING;
+  BEGIN
+    Put(text); n := Count(limits, err); Told(Text.FromInt(n) + " before byte " + Text.FromInt(err.offset) + ": " + D.Explain(err), Text.FromInt(values) + " before byte " + Text.FromInt(offset) + ": " + Name + sentence);
+    ASSERT((err.code = code) & (err.cut = cut) & (err.offset = offset));
+    (* The same without a file. *)
+    IF code # D.Ok THEN
+      data := Text.Encode(text); at := 0; n := 0; WHILE D.ParseNextWithin(data, limits, at, v, err) = D.Ok DO INC(n) END;
+      ASSERT(Text.Substr(sentence, 2, LEN(sentence) - 2, s)); Told(D.Explain(err), s); ASSERT((n = values) & (err.offset = offset) & (err.cut = cut))
+    END
+  END Says;
+
+BEGIN
+  D.Defaults(limits); count := 3; plain[0] := "1"; plain[1] := "{\"é\":2}"; plain[2] := "\"c\"";
+  Says("", 0, D.Ok, FALSE, -1, ": no error"); Says("\n \n", 0, D.Ok, FALSE, -1, ": no error"); Says("\u{feff}\n", 0, D.Ok, FALSE, -1, ": no error");
+  Says("\u{feff}1\n{\"é\":2}\r\n\"c\"", 3, D.Ok, FALSE, -1, ": no error"); Says("1\n{\"é\":2}\"c\"\n\n", 3, D.Ok, FALSE, -1, ": no error");
+  (* Damaged in the middle: what follows is not read. *)
+  Says("1\n{\"é\":2} {\"é\" 3}\n\"c\"\n", 2, D.Syntax, FALSE, 17, ", line 2, column 14: expected : after the key");
+  Says("1\n{\"é\":2}\n  [\n1,,2]\n\"c\"\n", 2, D.Syntax, FALSE, 17, ", line 4, column 3: expected a value: a string in double quotes, a number, true, false, null, [ or {");
+  Says("\u{feff}1 2,\n\"c\"\n", 1, D.Syntax, FALSE, 6, ", line 1, column 4: expected nothing more after the value"); count := 1;
+  Says("1 [2} \"c\"\n", 1, D.Syntax, FALSE, 4, ", line 1, column 5: expected a comma or ] after the value");
+  Says("1 ]", 1, D.Syntax, FALSE, 2, ", line 1, column 3: expected a value: a string in double quotes, a number, true, false, null, [ or {");
+  Says("1\n{\"a\":\"no end\n{\"a\":\"b\"}\n", 1, D.Syntax, FALSE, 14, ", line 2, column 13: expected an escape such as \\n: line ends, tabs and control characters cannot stand in a string");
+  Says("1\n{\"k\":1,\n \"k\":2}\n3", 1, D.Duplicate, FALSE, 11, ", line 3, column 2: the key k is already defined on line 2");
+  Says("1 {\"k\":1, \"k\":2", 1, D.Duplicate, FALSE, 10, ", line 1, column 11: the key k is already defined on line 1");
+  Says("1\ntruefalse", 1, D.Syntax, FALSE, 6, ", line 2, column 5: expected nothing more after the value"); Says("1\n2{}", 1, D.Syntax, FALSE, 3, ", line 2, column 2: expected a decimal number such as 12, -0.5 or 1e6");
+  Says("1\n\u{feff}2", 1, D.Syntax, FALSE, 2, ", line 2, column 1: a byte order mark belongs only at the very start"); count := 0;
+  Says("\u{feff}\u{feff}2", 0, D.Syntax, FALSE, 3, ", line 1, column 1: a byte order mark belongs only at the very start"); Says("\n\u{feff}2", 0, D.Syntax, FALSE, 1, ", line 2, column 1: a byte order mark belongs only at the very start");
+  (* A word or a number is wrong if a blank comes too early, and cut if the end does. *)
+  Says("tru e", 0, D.Syntax, FALSE, 3, ", line 1, column 4: expected true, false or null, or double quotes around a string"); Says("tru", 0, D.Syntax, TRUE, 0, ", line 1, column 1: expected the rest of the value that starts here");
+  Says("1.\n", 0, D.Syntax, FALSE, 2, ", line 1, column 3: expected a digit here"); Says("1.", 0, D.Syntax, TRUE, 0, ", line 1, column 1: expected the rest of the value that starts here");
+  (* An unfinished last line. *)
+  count := 1; Says("1\n{\"a\":[2,3", 1, D.Syntax, TRUE, 7, ", line 2, column 6: expected a closing ] for the array that starts here"); Says("1\n {\"a\\", 1, D.Syntax, TRUE, 4, ", line 2, column 3: expected closing quotes for the string that starts here");
+  Says("1 [\"\\\"]", 1, D.Syntax, TRUE, 3, ", line 1, column 4: expected closing quotes for the string that starts here");
+  count := 2; plain[1] := "12"; Says("1\n12", 2, D.Ok, FALSE, -1, ": no error");
+  (* Limits are those of one value. *)
+  count := 3; plain[0] := "[1,2]"; plain[1] := "[3,4]"; plain[2] := "12345"; limits.bytes := 5; limits.entries := 3; limits.depth := 1; Says("[1,2]\n\n   [3,4] 12345\n", 3, D.Ok, FALSE, -1, ": no error");
+  Says("[1,2]\n [3,4] [5, 6]", 2, D.TooLarge, FALSE, 13, ", line 2, column 8: this value is longer than the limit"); Says("[1,2] [3,4]\n 123456", 2, D.TooLarge, FALSE, 13, ", line 2, column 2: this value is longer than the limit");
+  Says("[1,2] [\"a\t123456", 1, D.Syntax, FALSE, 9, ", line 1, column 10: expected an escape such as \\n: line ends, tabs and control characters cannot stand in a string");
+  Says("[1,2] [\"a\n123456", 1, D.Syntax, FALSE, 9, ", line 1, column 10: expected an escape such as \\n: line ends, tabs and control characters cannot stand in a string");
+  Says("[1,2] [3,4]\n \"1234", 2, D.Syntax, TRUE, 13, ", line 2, column 2: expected closing quotes for the string that starts here");
+  Says("[1,2][3,4] [[]]", 2, D.TooLarge, FALSE, 12, ", line 1, column 13: this is nested deeper than the limit"); limits.entries := 2; count := 0; Says(" [1,2]", 0, D.TooLarge, FALSE, 4, ", line 1, column 5: there are more values than the limit");
+  limits.bytes := Largest; limits.depth := Largest; limits.entries := Largest; count := 1; Says("[1,2] ", 1, D.Ok, FALSE, -1, ": no error");
+  limits.duplicates := TRUE; plain[0] := "{\"a\":1,\"a\":2}"; Says("{\"a\":1,\"a\":2}", 1, D.Ok, FALSE, -1, ": no error")
+END Places;
+
+(* The file is read in pieces of 65536 bytes or more, and no value and no place may depend on where one ends. *)
+PROCEDURE Pieces;
+VAR limits: D.Limits; err: D.Error; r: S.Reader; v: D.Value; k, n, size: INTEGER; long, tail, text: STRING;
+BEGIN
+  D.Defaults(limits); count := 5; long := Times("é", Window DIV 2 - 40); plain[1] := "{\"é\":1}"; plain[2] := "true"; plain[3] := "123"; plain[4] := "[]";
+  tail := "\n\n {\"é\":1} true\r\n123 [\n]\n {\"b\":0,\n \"é\" \"c\"}";
+  FOR k := 0 TO 90 DO                                              (* every byte of tail is the first of the next piece once *)
+    plain[0] := "\"" + long + Times("x", k) + "\""; text := plain[0] + tail; Put(text); ASSERT(Count(limits, err) = 5);
+    Told(D.Explain(err), Name + ", line 7, column 6: expected : after the key"); ASSERT((err.offset = LEN(Text.Encode(text)) - 4) & ~err.cut);
+    ASSERT(S.Open(r, Name, err) = D.Ok); n := 0;
+    WHILE S.Next(r, v, err) DO ASSERT(S.Line(r) = 1 + 2 * ORD(n > 0) + ORD(n > 2)); INC(n) END; ASSERT(S.Line(r) = 4); S.Close(r)
+  END;
+  (* The place where a key was before, and a byte order mark that is not at the start of the file but at that of a piece. *)
+  FOR k := 0 TO 3 DO
+    plain[0] := "\"" + Times("x", Window - 3 - k) + "\""; Put(plain[0] + "\n{\"a\":1,\n\"a\":2}"); ASSERT(Count(limits, err) = 1);
+    Told(D.Explain(err), Name + ", line 3, column 1: the key a is already defined on line 2"); ASSERT(err.firstColumn = 2);
+    Put(plain[0] + " {\"a\":1,\"a\":2}"); ASSERT(Count(limits, err) = 1); ASSERT((err.line = 1) & (err.firstLine = 1) & (err.firstColumn = Window - k + 2) & (err.column = Window - k + 8));
+    Put(plain[0] + "\n\"é€\u{1f600}\" x"); INC(count); plain[1] := "\"é€\u{1f600}\""; ASSERT(Count(limits, err) = 2); ASSERT((err.line = 2) & (err.column = 7)); DEC(count);
+    Put("\"é€\" " + (Times(" ", Window + k) + "]")); plain[2] := plain[0]; plain[0] := "\"é€\""; ASSERT(Count(limits, err) = 1); ASSERT((err.line = 1) & (err.column = Window + 6 + k) & (err.offset = Window + 8 + k)); plain[0] := plain[2];
+    Put(plain[0] + "\n\u{feff}1"); ASSERT(Count(limits, err) = 1); Told(D.Explain(err), Name + ", line 2, column 1: a byte order mark belongs only at the very start");
+    Put(plain[0] + "\nNaN"); ASSERT(Count(limits, err) = 1); Told(D.Explain(err), Name + ", line 2, column 1: NaN and infinity are not allowed in JSON");
+    Put(plain[0] + "\n\u{1f600}"); ASSERT((Count(limits, err) = 1) & (err.code = D.Syntax)); Told(D.Explain(err), Name + ", line 2, column 1: expected a value: a string in double quotes, a number, true, false, null, [ or {")
+  END;
+  (* Blanks and values that are longer than a piece. *)
+  count := 4; size := 3 * Window + 7; plain[0] := "1"; plain[1] := "[\"" + Times("é ", size DIV 3 - 1) + "\"]"; plain[2] := plain[1]; plain[3] := "2"; size := LEN(Text.Encode(plain[1]));
+  long := Times(" ", Window + 1) + "\n"; text := long + plain[0] + long + plain[1] + long + plain[2] + plain[3] + long; Put(text); ASSERT((Count(limits, err) = 4) & (err.code = D.Ok));
+  ASSERT(S.Open(r, Name, err) = D.Ok); n := 1; WHILE S.Next(r, v, err) DO INC(n); IF n = 5 THEN n := 4 END; ASSERT(S.Line(r) = n) END; S.Close(r);
+  limits.bytes := size; ASSERT((Count(limits, err) = 4) & (err.code = D.Ok)); DEC(limits.bytes); ASSERT((Count(limits, err) = 1) & (err.code = D.TooLarge) & ~err.cut);
+  Told(D.Explain(err), Name + ", line 3, column 1: this value is longer than the limit"); ASSERT(err.offset = 2 * LEN(long) + 1);
+  limits.bytes := 10; ASSERT((Count(limits, err) = 1) & (err.code = D.TooLarge) & (err.offset = 2 * LEN(long) + 1));
+  (* The end in the middle of a long value. *)
+  D.Defaults(limits); ASSERT(Text.Substr(text, 0, 2 * LEN(long) + 1 + 2 * Window, tail)); Put(tail); ASSERT((Count(limits, err) = 1) & err.cut & (err.code = D.Syntax));
+  Told(D.Explain(err), Name + ", line 3, column 2: expected closing quotes for the string that starts here");
+  (* Many short ones. *)
+  count := 1; plain[0] := "[1]"; Put(Times("[1]\n", 60000)); ASSERT(S.Open(r, Name, err) = D.Ok); n := 0; WHILE S.Next(r, v, err) DO INC(n); ASSERT((S.Line(r) = n) & (D.Format(v) = "[1]")) END;
+  ASSERT((n = 60000) & (err.code = D.Ok)); S.Close(r)
+END Pieces;
+
+
+PROCEDURE Use(doc: D.Value);
+BEGIN seen := seen + (D.Format(doc) + " ")
+END Use;
+
+(* This is in the README too. *)
+(* held: all bytes so far. at: up to where they were read, 0 at first. last: no more will come. FALSE if err says what is wrong. *)
+PROCEDURE ReadOn(held: BYTES; VAR at: INTEGER; last: BOOLEAN; VAR err: JSON.Error): BOOLEAN;
+VAR doc: JSON.Value; from: INTEGER; good, wait: BOOLEAN;
+BEGIN
+  good := TRUE; wait := FALSE;
+  WHILE good & ~wait & (at < LEN(held)) DO
+    from := at; good := JSON.ParseNext(held, at, doc, err) = JSON.Ok;
+    IF err.cut & ~last THEN at := from; good := TRUE; wait := TRUE            (* read it again with more *)
+    ELSIF good THEN Use(doc)
+    ELSIF err.cut & (err.offset = LEN(held)) THEN good := TRUE; wait := TRUE  (* only blanks *) END
+  END
+RETURN good
+END ReadOn;
+
+PROCEDURE Part(data: BYTES; count: INTEGER): BYTES;
+VAR all: ARRAY 200 OF BYTE; part: BYTES;
+BEGIN all := data; ASSERT(Managed.Freeze(all, count, part) = Managed.Ok)
+RETURN part
+END Part;
+
+(* In bytes that come in pieces nothing may depend on where one ends. *)
+PROCEDURE Cuts;
+CONST All = "\u{feff} 12 -0.5\n1.25E-10 {\"é\":[1,2.50]}\"\\ud83d\\ude00\"[]true\tnull 0\n false \r\n 3e+05";
+VAR whole, part: BYTES; i, k, at: INTEGER; want: STRING; err: D.Error; v: D.Value; limits: D.Limits; pair: ARRAY 2 OF BYTE;
+
+  PROCEDURE One(text: STRING; cut: BOOLEAN; from: INTEGER);        (* The last value of text is whole. *)
+  VAR data: BYTES; at: INTEGER;
+  BEGIN
+    data := Text.Encode(text); at := 0; REPEAT ASSERT(D.ParseNext(data, at, v, err) = D.Ok) UNTIL at = LEN(data);
+    IF ~cut THEN from := -1 END; ASSERT((err.cut = cut) & (err.offset = from) & (err.line = 0) & (D.Explain(err) = "no error")); D.Defaults(limits); at := LEN(data);
+    IF cut THEN at := from; ASSERT((D.ParseNextWithin(data, limits, at, v, err) = D.Ok) & err.cut & (err.offset = from) & (at = LEN(data))) END
+  END One;
+
+  (* Each start of a number is a number, or it is cut. It is never wrong. *)
+  PROCEDURE Number(text: STRING; whole: STRING);                   (* whole: + where it is a number. *)
+  VAR k: INTEGER; s: STRING;
+  BEGIN
+    FOR k := 1 TO LEN(text) DO
+      ASSERT(Text.Substr(text, 0, k, s)); at := 0; part := Text.Encode("[]\n " + s);
+      ASSERT((D.ParseNext(part, at, v, err) = D.Ok) & ~err.cut & (at = 4));
+      IF whole[k - 1] = "+" THEN ASSERT((D.ParseNext(part, at, v, err) = D.Ok) & (D.Format(v) = s) & (at = 4 + k)); One("[]\n " + s, TRUE, 4); One(s + " ", FALSE, 0); One(s + "\n", FALSE, 0)
+      ELSE ASSERT((D.ParseNext(part, at, v, err) = D.Syntax) & (at = 4)) END;
+      ASSERT(err.cut & (err.offset = 4) OR (whole[k - 1] = "+"))
+    END
+  END Number;
+
+  PROCEDURE Wrong(text: STRING);
+  VAR data: BYTES; at, k, code, offset: INTEGER; good: BOOLEAN; first: STRING;
+  BEGIN
+    data := Text.Encode(text); at := 0; seen := ""; ASSERT(~ReadOn(data, at, TRUE, err) & ~err.cut); first := seen; code := err.code; offset := err.offset;
+    FOR k := 0 TO LEN(data) DO                                     (* cut into two *)
+      at := 0; seen := ""; good := ReadOn(Part(data, k), at, FALSE, err); IF good THEN good := ReadOn(data, at, TRUE, err) END;
+      ASSERT(~good); Told(seen, first); ASSERT(~err.cut & (err.code = code) & (err.offset = offset))
+    END;
+    at := 0; seen := ""; good := TRUE; k := 0; WHILE good DO ASSERT(k <= LEN(data)); good := ReadOn(Part(data, k), at, k = LEN(data), err); INC(k) END;
+    Told(seen, first); ASSERT(~err.cut & (err.code = code) & (err.offset = offset))
+  END Wrong;
+
+BEGIN
+  Number("1234", "++++"); Number("0", "+"); Number("-10", "-++"); Number("-0.250", "-+-+++"); Number("12.5e10", "++-+-++"); Number("1E+05", "+--++"); Number("0e-7", "+--+");
+  One("\"12\"", FALSE, 0); One("true", TRUE, 0); One("[] false", TRUE, 3); One("\n null", TRUE, 2); One("true\t", FALSE, 0); One("false\n", FALSE, 0); One("null ", FALSE, 0); One("[1]", FALSE, 0); One("{\"a\":1}", FALSE, 0); One("[]", FALSE, 0); One("{}", FALSE, 0); One("1 {}", FALSE, 0); One("{}1", TRUE, 2); One("\u{feff}7", TRUE, 3);
+  (* What is wrong as a whole is wrong however it is cut, at the same place. *)
+  Wrong("truefalse"); Wrong("1 nullnull"); Wrong("true[]"); Wrong("[] false\"a\""); Wrong("null,"); Wrong("0true"); Wrong("true1"); Wrong("12[]"); Wrong("1.5{}"); Wrong("tru e"); Wrong("[1]true]"); Wrong("\"a\"nullx 1");
+  (* 0EFH begins a mark only if the next byte is that of one. *)
+  FOR i := 0 TO 255 DO
+    pair[0] := 0EFH; pair[1] := i; ASSERT(Managed.Freeze(pair, 2, part) = Managed.Ok); at := 0;
+    ASSERT((D.ParseNext(part, at, v, err) # D.Ok) & (at = 0)); ASSERT(err.cut = (i = 0BBH))
+  END;
+  (* Only blanks: the place is the end. *)
+  FOR i := 0 TO 3 DO part := Text.Encode(Times("\n", i)); at := 0; ASSERT((D.ParseNext(part, at, v, err) = D.Syntax) & err.cut & (err.offset = i) & (at = 0)) END;
+  at := 2; part := Text.Encode("1 \n "); ASSERT((D.ParseNext(part, at, v, err) = D.Syntax) & err.cut & (err.offset = 4) & (at = 2));
+  part := Text.Encode("{\"a\":"); at := 0; ASSERT((D.ParseNext(part, at, v, err) = D.Syntax) & err.cut & (err.offset < LEN(part)));
+  D.Defaults(limits); limits.bytes := 0; at := 0; ASSERT((D.ParseNextWithin(part, limits, at, v, err) = D.InvalidRange) & (at = 0) & ~err.cut & (err.offset = -1)); limits.bytes := -1; ASSERT(D.ParseNextWithin(part, limits, at, v, err) = D.InvalidRange);
+  D.Defaults(limits); limits.depth := 0; ASSERT(D.ParseNextWithin(part, limits, at, v, err) = D.InvalidRange);
+  (* All cuts into two, and byte by byte. *)
+  whole := Text.Encode(All); want := "12 -0.5 1.25E-10 {\"é\":[1,2.50]} \"\u{1f600}\" [] true null 0 false 3e+05 ";
+  FOR k := 0 TO LEN(whole) DO
+    part := Part(whole, k); at := 0; seen := ""; ASSERT(ReadOn(part, at, FALSE, err)); ASSERT(ReadOn(whole, at, TRUE, err)); Told(seen, want); ASSERT(at = LEN(whole))
+  END;
+  at := 0; seen := ""; FOR k := 0 TO LEN(whole) DO ASSERT(ReadOn(Part(whole, k), at, k = LEN(whole), err)) END; Told(seen, want);
+  part := Text.Encode("1 \n"); at := 0; seen := ""; ASSERT(ReadOn(part, at, TRUE, err)); Told(seen, "1 "); at := 0; ASSERT(ReadOn(Text.Encode(" \n"), at, TRUE, err));
+  part := Text.Encode("1 true"); at := 0; seen := ""; ASSERT(ReadOn(part, at, FALSE, err) & (at = 2)); Told(seen, "1 "); ASSERT(ReadOn(part, at, TRUE, err) & (at = 6)); Told(seen, "1 true ");
+  at := 0; ASSERT(~ReadOn(Text.Encode("1 [2"), at, TRUE, err) & err.cut); at := 0; ASSERT(ReadOn(Text.Encode("1 [2"), at, FALSE, err) & (at = 2)); at := 0; ASSERT(~ReadOn(Text.Encode("1 [2}"), at, FALSE, err) & ~err.cut)
+END Cuts;
+
+(* Which numbers of open files the system shows for this program. *)
+PROCEDURE OpenFiles(): INTEGER;
+VAR i, count, why: INTEGER; there: BOOLEAN;
+BEGIN
+  count := 0; FOR i := 0 TO 99 DO IF (Folders.CheckExists("/dev/fd/" + Text.FromInt(i), there, why) = IO.Ok) & there THEN INC(count) END END
+RETURN count
+END OpenFiles;
+
+(* Nothing is left open, and no temporary file is left in the folder. *)
+PROCEDURE Leftovers;
+VAR r: S.Reader; w: S.Writer; b: D.Builder; v: D.Value; err: D.Error; i, before, why: INTEGER;
+BEGIN
+  Put("1 2"); before := OpenFiles(); ASSERT((S.Open(r, Name, err) = D.Ok) & (OpenFiles() = before + 1) & S.Next(r, v, err)); S.Close(r); ASSERT(OpenFiles() = before);
+  FOR i := 0 TO 4 DO                                               (* A folder can be removed only when it is empty. *)
+    ASSERT(Folders.Create("left", why) = IO.Ok); ASSERT(S.Create(w, "left/x", err) = D.Ok); ASSERT(Folders.Remove("left", why) # IO.Ok); ASSERT(OpenFiles() > before);
+    IF i > 1 THEN D.AddInt(b, 1); ASSERT(S.Add(w, b, err) = D.Ok) END; IF i MOD 2 = 1 THEN D.EndMap(b); ASSERT(S.Add(w, b, err) = D.InvalidState) END;
+    IF i = 4 THEN ASSERT((S.Finish(w, err) = D.Ok) & (Files.Remove("left/x", why) = IO.Ok)) ELSIF i MOD 2 = 1 THEN ASSERT(S.Finish(w, err) = D.InvalidState) ELSE S.Cancel(w) END;
+    ASSERT(OpenFiles() = before); ASSERT(Folders.Remove("left", why) = IO.Ok)
+  END;
+  ASSERT(S.Create(w, "left/x", err) = D.CannotWrite); D.EndMap(b); ASSERT(S.Add(w, b, err) = D.CannotWrite); S.Cancel(w); ASSERT(OpenFiles() = before)
+END Leftovers;
+
+PROCEDURE Calls;
+VAR r: S.Reader; w, other: S.Writer; v, none: D.Value; b: D.Builder; err: D.Error; limits: D.Limits; i: INTEGER; s: STRING;
+BEGIN
+  D.Defaults(limits);
+  ASSERT((S.Open(r, "no-such-file", err) = D.FileMissing) & ~S.Next(r, v, err) & (err.code = D.FileMissing)); Told(D.Explain(err), "no-such-file: the file does not exist"); S.Close(r);
+  ASSERT(~S.Next(r, v, err) & (err.code = D.InvalidState)); S.Close(r); ASSERT(S.Open(r, ".", err) # D.Ok); S.Close(r);
+  err.name := "no-such-file"; ASSERT((S.Open(r, err.name, err) = D.FileMissing) & (err.name = "no-such-file")); S.Close(r);
+  limits.depth := 0; Put("1"); ASSERT((S.OpenWithin(r, Name, limits, err) = D.InvalidRange) & (err.name = Name) & ~S.Next(r, v, err) & (err.code = D.InvalidRange));
+  ASSERT((S.Open(r, Name, err) = D.Ok) & (S.Open(r, Name, err) = D.InvalidState) & S.Next(r, v, err) & (D.Format(v) = "1") & ~S.Next(r, v, err) & (err.code = D.Ok)); S.Close(r);
+  ASSERT((S.Open(r, Name, err) = D.Ok) & (S.Line(r) = 0)); S.Close(r);
+  (* Written: one value on each line. *)
+  ASSERT((S.Create(w, Name, err) = D.Ok) & (S.Create(w, Name, err) = D.InvalidState)); D.BeginMap(b); D.PutText(b, "a", "x\n\u{2028}</"); D.PutInt(b, "b", 1); D.EndMap(b); ASSERT(S.Add(w, b, err) = D.Ok);
+  ASSERT((D.Parse("[ 1.0,\n null ]", v, err) = D.Ok) & (S.AddValue(w, v, err) = D.Ok)); D.AddText(b, ""); ASSERT(S.Add(w, b, err) = D.Ok); Told(Held(), "1");
+  ASSERT((S.Finish(w, err) = D.Ok) & (err.code = D.Ok) & (err.name = Name)); s := "{\"a\":\"x\\n\u{2028}</\",\"b\":1}\n[1.0,null]\n\"\"\n"; Told(Held(), s);
+  ASSERT((S.Finish(w, err) = D.InvalidState) & (S.AddValue(w, v, err) = D.InvalidState)); D.AddInt(b, 1); ASSERT(S.Add(w, b, err) = D.InvalidState); D.AddInt(b, 2); ASSERT((D.Finish(b, plain[0], err) = D.Ok) & (plain[0] = "2"));
+  (* The first failure stays, and the old file too. *)
+  ASSERT(S.Create(w, Name, err) = D.Ok); D.AddInt(b, 1); ASSERT(S.Add(w, b, err) = D.Ok); D.BeginArray(b); D.EndMap(b);
+  ASSERT(S.Add(w, b, err) = D.InvalidState); Told(D.Explain(err), Name + ", call 2: there is no object to end here"); D.AddInt(b, 1); ASSERT((S.Add(w, b, err) = D.InvalidState) & (err.call = 2) & (S.AddValue(w, v, err) = D.InvalidState));
+  ASSERT((S.Finish(w, err) = D.InvalidState) & (err.call = 2)); Told(Held(), s);
+  ASSERT((S.Create(w, Name, err) = D.Ok) & (S.AddValue(w, none, err) = D.InvalidState)); S.Cancel(w); Told(Held(), s); S.Cancel(w);
+  ASSERT((S.Create(other, "no-such-folder/x", err) = D.CannotWrite) & (S.AddValue(other, v, err) = D.CannotWrite) & (S.Finish(other, err) = D.CannotWrite)); Told(D.Explain(err), "no-such-folder/x: the folder does not exist");
+  (* Lines that end near the end of the block that is written at once. *)
+  FOR i := 4085 TO 4100 DO
+    ASSERT(S.Create(w, Name, err) = D.Ok); D.AddText(b, Times("x", i)); ASSERT(S.Add(w, b, err) = D.Ok); D.AddInt(b, 7); ASSERT((S.Add(w, b, err) = D.Ok) & (S.Finish(w, err) = D.Ok)); ASSERT(Held() = "\"" + Times("x", i) + "\"\n7\n")
+  END;
+  ASSERT((S.Create(w, Name, err) = D.Ok) & (S.Finish(w, err) = D.Ok) & (Held() = ""))
+END Calls;
+
+PROCEDURE main(): INTEGER;
+VAR why: INTEGER;
+BEGIN Lines; Places; Pieces; Cuts; Leftovers; Calls; ASSERT(Files.Remove(Name, why) = IO.Ok); ASSERT(Console.PrintLine("all checks passed") = 0)
+RETURN 0
+END main;
+END Main.

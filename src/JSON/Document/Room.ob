@@ -1,0 +1,244 @@
+MODULE JSON.Document;
+(* Room to work in, and conversions between bytes and texts.
+   An array has a fixed length, so there is one record for each of many sizes,
+   four times as long each time, up to more than any machine has. A procedure
+   variable runs the work on the arrays of the smallest that fits, and they are
+   freed before the call returns. What is not used of an array costs no memory,
+   only addresses. *)
+IMPORT Bytes, Managed := Bytes.Managed, Strings := Text, UTF8 := Text.UTF8;
+
+TYPE
+  (* A value that is not in its place in the nodes yet. *)
+  Item = RECORD
+    kind, line, column, key, size, first, count: INTEGER;   (* As in a node. While it is open, count is the item around it. *)
+    order, spare: INTEGER;                                  (* For sorting. *)
+    at: INTEGER                                             (* The place in the input of its key, or of the value itself. *)
+  END;
+
+  (* What the work needs, extended for each use. *)
+  Job = RECORD done: BOOLEAN END;
+  Work = PROCEDURE (VAR job: Job; VAR text, stage: ARRAY OF BYTE; VAR items: ARRAY OF Item; VAR a, b: ARRAY OF BYTE);
+
+  Bytes0 = POINTER TO RECORD a, b: ARRAY 1024 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes1 = POINTER TO RECORD a, b: ARRAY 4096 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes2 = POINTER TO RECORD a, b: ARRAY 16384 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes3 = POINTER TO RECORD a, b: ARRAY 65536 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes4 = POINTER TO RECORD a, b: ARRAY 262144 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes5 = POINTER TO RECORD a, b: ARRAY 1048576 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes6 = POINTER TO RECORD a, b: ARRAY 4194304 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes7 = POINTER TO RECORD a, b: ARRAY 16777216 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes8 = POINTER TO RECORD a, b: ARRAY 67108864 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes9 = POINTER TO RECORD a, b: ARRAY 268435456 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes10 = POINTER TO RECORD a, b: ARRAY 1073741824 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes11 = POINTER TO RECORD a, b: ARRAY 4294967296 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes12 = POINTER TO RECORD a, b: ARRAY 17179869184 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes13 = POINTER TO RECORD a, b: ARRAY 68719476736 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes14 = POINTER TO RECORD a, b: ARRAY 274877906944 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Bytes15 = POINTER TO RECORD a, b: ARRAY 1099511627776 OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  Items0 = POINTER TO RECORD a: ARRAY 16 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items1 = POINTER TO RECORD a: ARRAY 64 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items2 = POINTER TO RECORD a: ARRAY 256 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items3 = POINTER TO RECORD a: ARRAY 1024 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items4 = POINTER TO RECORD a: ARRAY 4096 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items5 = POINTER TO RECORD a: ARRAY 16384 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items6 = POINTER TO RECORD a: ARRAY 65536 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items7 = POINTER TO RECORD a: ARRAY 262144 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items8 = POINTER TO RECORD a: ARRAY 1048576 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items9 = POINTER TO RECORD a: ARRAY 4194304 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items10 = POINTER TO RECORD a: ARRAY 16777216 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items11 = POINTER TO RECORD a: ARRAY 67108864 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items12 = POINTER TO RECORD a: ARRAY 268435456 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items13 = POINTER TO RECORD a: ARRAY 1073741824 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items14 = POINTER TO RECORD a: ARRAY 4294967296 OF Item END;   (* LIMITS.md#sizes-of-room *)
+  Items15 = POINTER TO RECORD a: ARRAY 17179869184 OF Item END;   (* LIMITS.md#sizes-of-room *)
+
+(* ---- Nodes ---- *)
+
+PROCEDURE NodeSize(width: INTEGER): INTEGER;
+RETURN 1 + Fields * width
+END NodeSize;
+
+(* How wide the places must be for so many bytes of text and so many nodes. *)
+PROCEDURE WidthFor(bytes, nodes: INTEGER): INTEGER;
+CONST Narrow = 80000000H;   (* LIMITS.md#fixed-by-the-standard *)
+VAR width: INTEGER;
+BEGIN width := 4; IF (bytes >= Narrow) OR (nodes >= Narrow) THEN width := 8 END
+RETURN width
+END WidthFor;
+
+PROCEDURE KindOf(nodes: ARRAY OF BYTE; width, at: INTEGER): INTEGER;
+RETURN nodes[at * NodeSize(width)]
+END KindOf;
+
+PROCEDURE FieldOf(nodes: ARRAY OF BYTE; width, at, field: INTEGER): INTEGER;
+VAR i, k, x: INTEGER;
+BEGIN
+  i := at * NodeSize(width) + 1 + field * width;
+  x := nodes[i] + LSL(nodes[i + 1], 8) + LSL(nodes[i + 2], 16) + LSL(nodes[i + 3], 24);
+  IF width = 8 THEN FOR k := 4 TO 7 DO x := x + LSL(nodes[i + k], 8 * k) END END   (* LIMITS.md#fixed-by-the-standard *)
+RETURN x
+END FieldOf;
+
+PROCEDURE PutField(VAR nodes: ARRAY OF BYTE; width, at, field, value: INTEGER);
+VAR i, k: INTEGER;
+BEGIN
+  i := at * NodeSize(width) + 1 + field * width;
+  FOR k := 0 TO width - 1 DO nodes[i + k] := value MOD 256; value := value DIV 256 END
+END PutField;
+
+(* ---- Arrays ---- *)
+
+(* Run work with two more arrays, a and b, of at least size bytes each. job.done
+   stays FALSE if there is no memory for them. *)
+PROCEDURE WithBytes(size: INTEGER; VAR job: Job; VAR text, stage: ARRAY OF BYTE; VAR items: ARRAY OF Item; work: Work);
+VAR b0: Bytes0; b1: Bytes1; b2: Bytes2; b3: Bytes3; b4: Bytes4; b5: Bytes5; b6: Bytes6; b7: Bytes7; b8: Bytes8; b9: Bytes9; b10: Bytes10; b11: Bytes11; b12: Bytes12; b13: Bytes13; b14: Bytes14; b15: Bytes15;
+BEGIN
+  IF size <= 1024 THEN NEW(b0); IF b0 # NIL THEN work(job, text, stage, items, b0.a, b0.b); FREE(b0) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 4096 THEN NEW(b1); IF b1 # NIL THEN work(job, text, stage, items, b1.a, b1.b); FREE(b1) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 16384 THEN NEW(b2); IF b2 # NIL THEN work(job, text, stage, items, b2.a, b2.b); FREE(b2) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 65536 THEN NEW(b3); IF b3 # NIL THEN work(job, text, stage, items, b3.a, b3.b); FREE(b3) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 262144 THEN NEW(b4); IF b4 # NIL THEN work(job, text, stage, items, b4.a, b4.b); FREE(b4) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 1048576 THEN NEW(b5); IF b5 # NIL THEN work(job, text, stage, items, b5.a, b5.b); FREE(b5) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 4194304 THEN NEW(b6); IF b6 # NIL THEN work(job, text, stage, items, b6.a, b6.b); FREE(b6) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 16777216 THEN NEW(b7); IF b7 # NIL THEN work(job, text, stage, items, b7.a, b7.b); FREE(b7) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 67108864 THEN NEW(b8); IF b8 # NIL THEN work(job, text, stage, items, b8.a, b8.b); FREE(b8) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 268435456 THEN NEW(b9); IF b9 # NIL THEN work(job, text, stage, items, b9.a, b9.b); FREE(b9) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 1073741824 THEN NEW(b10); IF b10 # NIL THEN work(job, text, stage, items, b10.a, b10.b); FREE(b10) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 4294967296 THEN NEW(b11); IF b11 # NIL THEN work(job, text, stage, items, b11.a, b11.b); FREE(b11) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 17179869184 THEN NEW(b12); IF b12 # NIL THEN work(job, text, stage, items, b12.a, b12.b); FREE(b12) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 68719476736 THEN NEW(b13); IF b13 # NIL THEN work(job, text, stage, items, b13.a, b13.b); FREE(b13) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 274877906944 THEN NEW(b14); IF b14 # NIL THEN work(job, text, stage, items, b14.a, b14.b); FREE(b14) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 1099511627776 THEN NEW(b15); IF b15 # NIL THEN work(job, text, stage, items, b15.a, b15.b); FREE(b15) END   (* LIMITS.md#sizes-of-room *)
+  END
+END WithBytes;
+
+(* The first two arrays. *)
+PROCEDURE WithText(size: INTEGER; VAR job: Job; work: Work);
+VAR none: ARRAY 1 OF BYTE; nothing: ARRAY 1 OF Item;
+BEGIN WithBytes(size, job, none, none, nothing, work)
+END WithText;
+
+(* Run work with that many items, and with two arrays for as many nodes. *)
+PROCEDURE WithNodes(count, width: INTEGER; VAR job: Job; VAR text, stage: ARRAY OF BYTE; work: Work);
+VAR size: INTEGER; i0: Items0; i1: Items1; i2: Items2; i3: Items3; i4: Items4; i5: Items5; i6: Items6; i7: Items7; i8: Items8; i9: Items9; i10: Items10; i11: Items11; i12: Items12; i13: Items13; i14: Items14; i15: Items15;
+BEGIN
+  size := count * NodeSize(width);
+  IF count <= 16 THEN NEW(i0); IF i0 # NIL THEN WithBytes(size, job, text, stage, i0.a, work); FREE(i0) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 64 THEN NEW(i1); IF i1 # NIL THEN WithBytes(size, job, text, stage, i1.a, work); FREE(i1) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 256 THEN NEW(i2); IF i2 # NIL THEN WithBytes(size, job, text, stage, i2.a, work); FREE(i2) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 1024 THEN NEW(i3); IF i3 # NIL THEN WithBytes(size, job, text, stage, i3.a, work); FREE(i3) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 4096 THEN NEW(i4); IF i4 # NIL THEN WithBytes(size, job, text, stage, i4.a, work); FREE(i4) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 16384 THEN NEW(i5); IF i5 # NIL THEN WithBytes(size, job, text, stage, i5.a, work); FREE(i5) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 65536 THEN NEW(i6); IF i6 # NIL THEN WithBytes(size, job, text, stage, i6.a, work); FREE(i6) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 262144 THEN NEW(i7); IF i7 # NIL THEN WithBytes(size, job, text, stage, i7.a, work); FREE(i7) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 1048576 THEN NEW(i8); IF i8 # NIL THEN WithBytes(size, job, text, stage, i8.a, work); FREE(i8) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 4194304 THEN NEW(i9); IF i9 # NIL THEN WithBytes(size, job, text, stage, i9.a, work); FREE(i9) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 16777216 THEN NEW(i10); IF i10 # NIL THEN WithBytes(size, job, text, stage, i10.a, work); FREE(i10) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 67108864 THEN NEW(i11); IF i11 # NIL THEN WithBytes(size, job, text, stage, i11.a, work); FREE(i11) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 268435456 THEN NEW(i12); IF i12 # NIL THEN WithBytes(size, job, text, stage, i12.a, work); FREE(i12) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 1073741824 THEN NEW(i13); IF i13 # NIL THEN WithBytes(size, job, text, stage, i13.a, work); FREE(i13) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 4294967296 THEN NEW(i14); IF i14 # NIL THEN WithBytes(size, job, text, stage, i14.a, work); FREE(i14) END   (* LIMITS.md#sizes-of-room *)
+  ELSIF count <= 17179869184 THEN NEW(i15); IF i15 # NIL THEN WithBytes(size, job, text, stage, i15.a, work); FREE(i15) END   (* LIMITS.md#sizes-of-room *)
+  END
+END WithNodes;
+
+(* ---- Bytes and texts ---- *)
+
+(* Hand over the only reference, so that + can extend it in place. *)
+PROCEDURE Take(VAR data: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := data; data := empty
+RETURN result
+END Take;
+
+PROCEDURE TakeText(VAR s: STRING): STRING;
+VAR result, empty: STRING;
+BEGIN result := s; s := empty
+RETURN result
+END TakeText;
+
+(* A loop of its own, without a VAR parameter but the array: that is much faster. *)
+PROCEDURE Fill(a: ARRAY OF BYTE; from: INTEGER; VAR block: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(block) - 1 DO block[i] := a[from + i] END
+END Fill;
+
+PROCEDURE AppendBlocks(a: ARRAY OF BYTE; VAR start, count: INTEGER; VAR block: ARRAY OF BYTE; VAR result: BYTES);
+BEGIN
+  WHILE count >= LEN(block) DO
+    Fill(a, start, block); result := Take(result) + BYTES(block); INC(start, LEN(block)); DEC(count, LEN(block))
+  END
+END AppendBlocks;
+
+PROCEDURE AppendPages(a: ARRAY OF BYTE; VAR start, count: INTEGER; VAR result: BYTES);
+VAR page: ARRAY 16384 OF BYTE;   (* LIMITS.md#blocks-for-copying *)
+BEGIN AppendBlocks(a, start, count, page, result)
+END AppendPages;
+
+(* The first count bytes of an array.
+   STOPGAP: Managed.Freeze of the stdlib 1.0.0 does the same, but slowly for a
+   part of an array. See TODO.md. *)
+PROCEDURE Frozen(a: ARRAY OF BYTE; count: INTEGER): BYTES;
+VAR start: INTEGER; result, rest: BYTES; part: Bytes.Range; large: ARRAY 1024 OF BYTE; small: ARRAY 64 OF BYTE;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  start := 0;
+  IF count >= 16384 THEN AppendPages(a, start, count, result) END;   (* LIMITS.md#blocks-for-copying *)
+  IF count >= LEN(large) THEN AppendBlocks(a, start, count, large, result) END;
+  IF count >= LEN(small) THEN AppendBlocks(a, start, count, small, result) END;
+  IF count > 0 THEN
+    part.start := start; part.count := count; ASSERT(Managed.FreezeRange(a, start + count, part, rest) = Managed.Ok);
+    IF LEN(result) = 0 THEN result := rest ELSE result := Take(result) + rest END
+  END
+RETURN result
+END Frozen;
+
+(* A part of data, all of it without copying. *)
+PROCEDURE Slice(data: BYTES; start, count: INTEGER): BYTES;
+VAR block: ARRAY 512 OF BYTE; result: BYTES; i: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  IF count = LEN(data) THEN result := data
+  ELSE
+    WHILE count >= LEN(block) DO
+      FOR i := 0 TO LEN(block) - 1 DO block[i] := data[start + i] END;
+      result := Take(result) + BYTES(block); INC(start, LEN(block)); DEC(count, LEN(block))
+    END;
+    IF count > 0 THEN
+      FOR i := 0 TO count - 1 DO block[i] := data[start + i] END;
+      IF LEN(result) = 0 THEN result := Frozen(block, count) ELSE result := Take(result) + Frozen(block, count) END
+    END
+  END
+RETURN result
+END Slice;
+
+(* The UTF-8 of a text.
+   STOPGAP: Text.Encode of the stdlib 1.0.0 joins single characters, which is
+   slow. See TODO.md. *)
+PROCEDURE Encoded(s: STRING): BYTES;
+VAR block: ARRAY 512 OF BYTE; result: BYTES; i, used: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  used := 0;
+  FOR i := 0 TO LEN(s) - 1 DO
+    IF used > LEN(block) - 4 THEN result := Take(result) + Frozen(block, used); used := 0 END;
+    IF s[i] < 80X THEN block[used] := ORD(s[i]); INC(used) ELSE ASSERT(UTF8.Encode(block, used, ORD(s[i])) = UTF8.Ok) END
+  END;
+  IF LEN(result) = 0 THEN result := Frozen(block, used) ELSE result := Take(result) + Frozen(block, used) END
+RETURN result
+END Encoded;
+
+(* The text of a part that is valid UTF-8. *)
+PROCEDURE Decoded(data: BYTES; start, count: INTEGER): STRING;
+VAR block: ARRAY 512 OF BYTE; piece: Bytes.Range; result, more: STRING; i, at: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  WHILE count > 0 DO
+    piece.start := 0; piece.count := count;
+    IF count > LEN(block) THEN
+      piece.count := LEN(block);
+      WHILE data[start + piece.count] DIV 64 = 2 DO DEC(piece.count) END   (* not inside a character *)
+    END;
+    FOR i := 0 TO piece.count - 1 DO block[i] := data[start + i] END;
+    ASSERT(Strings.DecodeField(block, piece, more, at) = UTF8.Ok); result := TakeText(result) + more;
+    INC(start, piece.count); DEC(count, piece.count)
+  END
+RETURN result
+END Decoded;
+END JSON.Document.

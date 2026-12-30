@@ -1,0 +1,11 @@
+[package]
+name = "json-test-small"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Long runs of blanks in a file of many values. Run it with --heap-size 16M."
+files = ["src/**"]
+
+[dependencies]
+"@oberon/json" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

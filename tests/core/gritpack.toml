@@ -1,0 +1,11 @@
+[package]
+name = "json-test-core"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Module JSON: the event reader and the writer, whole and in pieces."
+files = ["src/**"]
+
+[dependencies]
+"@oberon/json" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

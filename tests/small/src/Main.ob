@@ -1,0 +1,55 @@
+(* The limit bytes bounds the memory, however many blanks stand before, between and after the values: run it with --heap-size 16M. Each run of
+   blanks is longer than that heap. *)
+MODULE Main;
+IMPORT D := JSON.Document, S := JSON.Sequence, Files := IO.Files, Console := IO.Console, Bytes, IO, Text;
+
+CONST Name = "blanks.jsonl"; Lines = 18000; Width = 1000;      (* 18 MB of blanks in 18000 lines *)
+
+VAR f: Files.File; n: INTEGER;
+
+PROCEDURE Put(text: STRING);
+VAR block: ARRAY 64 OF BYTE; data: BYTES; part: Bytes.Range; sent: INTEGER;
+BEGIN data := Text.Encode(text); block := data; part.start := 0; part.count := LEN(data); ASSERT(Files.WriteAllRange(f, block, part, sent) = IO.Ok)
+END Put;
+
+PROCEDURE Blanks(blank: INTEGER);
+VAR line: ARRAY Width OF BYTE; part: Bytes.Range; i, sent: INTEGER;
+BEGIN
+  FOR i := 0 TO Width - 1 DO line[i] := blank END; line[Width - 1] := 10; part.start := 0; part.count := Width;
+  FOR i := 1 TO Lines DO ASSERT(Files.WriteAllRange(f, line, part, sent) = IO.Ok) END
+END Blanks;
+
+PROCEDURE Value(i: INTEGER): STRING;
+VAR s: STRING;
+BEGIN CASE i OF 0: s := "1" | 1: s := "true" | 2: s := "\"a\"" | 3: s := "[null]" | 4: s := "{\"b\":-2.5e3}" ELSE s := "[" END
+RETURN s
+END Value;
+
+(* Each run of blanks has so many lines. *)
+PROCEDURE Read(values, lines: INTEGER);
+VAR r: S.Reader; limits: D.Limits; v: D.Value; err: D.Error;
+BEGIN
+  D.Defaults(limits); limits.bytes := 100; ASSERT(S.OpenWithin(r, Name, limits, err) = D.Ok); n := 0;
+  WHILE S.Next(r, v, err) DO ASSERT((D.Format(v) = Value(n)) & (S.Line(r) = (n + 1) * lines + 1) & ~err.cut & (err.offset = -1)); INC(n) END;
+  ASSERT(n = values); IF err.code # D.Ok THEN ASSERT((err.code = D.TooLarge) & (err.line = 6 * Lines + 1) & (err.column = 1)) END; ASSERT(~err.cut); n := err.code; S.Close(r)
+END Read;
+
+(* One value between blanks of one kind. *)
+PROCEDURE Between(blank, lines: INTEGER);
+BEGIN
+  ASSERT(Files.OpenTruncate(f, Name) = IO.Ok); Blanks(blank); Put("1"); Blanks(blank); ASSERT(Files.Close(f) = IO.Ok);
+  Read(1, lines); ASSERT(n = D.Ok)
+END Between;
+
+PROCEDURE main(): INTEGER;
+VAR i, k, why: INTEGER;
+BEGIN
+  FOR k := 0 TO 1 DO                             (* the second time with an array that never ends *)
+    ASSERT(Files.OpenTruncate(f, Name) = IO.Ok); FOR i := 0 TO 4 + k DO Blanks(32); Put(Value(i)) END; Blanks(32); ASSERT(Files.Close(f) = IO.Ok);
+    Read(5, Lines); ASSERT((n = D.Ok) = (k = 0))
+  END;
+  Between(9, Lines); Between(13, Lines); Between(10, Lines * Width);
+  ASSERT(Files.Remove(Name, why) = IO.Ok); ASSERT(Console.PrintLine("all checks passed") = 0)
+RETURN 0
+END main;
+END Main.

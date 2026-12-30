@@ -1,0 +1,60 @@
+MODULE JSON.Document;
+(* Documents in files. *)
+IMPORT Files := IO.Files, IO;
+
+(** The Error for a file that cannot be read or written, with a sentence that says why. `reason` is one of IO.Files. For programs that
+    handle JSON files themselves and want the same messages. *)
+PROCEDURE FileFailed*(path: STRING; reason: INTEGER; writing: BOOLEAN; VAR err: Error): INTEGER;
+VAR code: INTEGER; name: STRING;
+BEGIN
+  name := path;                              (* path can be err.name *)
+  IF writing THEN code := CannotWrite ELSE code := CannotRead END;
+  CASE reason OF
+    Files.Missing: IF writing THEN Refuse(err, code, NoFolder) ELSE Refuse(err, FileMissing, NoReason) END
+  | Files.TooLarge: IF writing THEN Refuse(err, code, NoReason) ELSE Refuse(err, TooLarge, ManyBytes) END
+  | Files.NoMemory: Refuse(err, NoSpace, NoReason)
+  | Files.Denied: IF writing THEN Refuse(err, code, WriteDenied) ELSE Refuse(err, code, ReadDenied) END
+  | Files.IsDirectory: Refuse(err, code, IsDirectory)
+  | Files.InvalidPath: Refuse(err, code, BadName)
+  | Files.StorageFull: Refuse(err, code, DiskFull)
+  ELSE Refuse(err, code, NoReason) END;
+  err.name := name
+RETURN err.code
+END FileFailed;
+
+(** Read a file as `LoadFile` does, but with your own limits. InvalidRange if one of them is below 1. *)
+PROCEDURE LoadFileWithin*(path: STRING; limits: Limits; VAR doc: Value; VAR err: Error): INTEGER;
+VAR data: BYTES; report: Files.Report; name: STRING; code: INTEGER;
+BEGIN
+  name := path;                              (* path can be err.name or a text of doc *)
+  IF ParseBytesWithin(data, limits, doc, err) = InvalidRange THEN (* the limits come before the file *)
+  ELSIF Files.ReadAll(name, limits.bytes, data, report) # IO.Ok THEN code := FileFailed(name, report.reason, FALSE, err)
+  ELSIF ParseBytesWithin(data, limits, doc, err) = Ok THEN (* doc is set *) END;
+  err.name := name
+RETURN err.code
+END LoadFileWithin;
+
+(** Read a file with one JSON text, as `Parse` does. FileMissing, CannotRead, or what `Parse` gives.
+    `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE LoadFile*(path: STRING; VAR doc: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN LoadFileWithin(path, limits, doc, err)
+END LoadFile;
+
+(** Write a document to a file, indented by 2 spaces and with a line end after it. Another program sees the old file or the new one, never
+    a part, and a failure leaves the old one. InvalidState for a `doc` that nothing was read into. `err` is always set.
+
+    The file is a new one that takes the name of the old: only its owner can read and write it, whatever the rights of the old one were,
+    and also if that was read-only. If `path` is a link, the link is replaced, and the file that it pointed to stays as it is.
+    It is not promised to be on the disk if the power fails at once. *)
+PROCEDURE SaveFile*(path: STRING; doc: Value; VAR err: Error): INTEGER;
+VAR report: Files.Report; data: BYTES; line: ARRAY 1 OF BYTE; name: STRING; code: INTEGER;
+BEGIN
+  name := path; Refuse(err, Ok, NoReason); line[0] := 10;
+  IF doc.kind = None THEN Refuse(err, InvalidState, IsNone)
+  ELSE data := FormatBytes(doc, 2); IF Files.Replace(name, Take(data) + BYTES(line), report) # IO.Ok THEN code := FileFailed(name, report.reason, TRUE, err) END END;
+  err.name := name
+RETURN err.code
+END SaveFile;
+END JSON.Document.

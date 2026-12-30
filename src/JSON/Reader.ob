@@ -1,0 +1,367 @@
+MODULE JSON;
+(* The event reader. It takes the input byte by byte and keeps nothing of it but what is in scratch, so a piece of input can end
+   anywhere. After a failure only a Reset helps. *)
+IMPORT Bytes, UTF8 := Text.UTF8;
+
+PROCEDURE Fail(VAR r: Reader; status, at: INTEGER): INTEGER;
+BEGIN r.state := Failed; r.errorAt := at
+RETURN status
+END Fail;
+
+(* The last byte that was read is wrong. *)
+PROCEDURE Wrong(VAR r: Reader; status: INTEGER): INTEGER;
+RETURN Fail(r, status, r.offset - 1)
+END Wrong;
+
+PROCEDURE IsDigit(b: INTEGER): BOOLEAN;
+RETURN (b >= ORD("0")) & (b <= ORD("9"))
+END IsDigit;
+
+PROCEDURE IsBlank(b: INTEGER): BOOLEAN;
+RETURN (b = 32) OR (b = 9) OR (b = 10) OR (b = 13)
+END IsBlank;
+
+PROCEDURE HexDigit(b: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := -1;
+  IF IsDigit(b) THEN n := b - ORD("0") ELSIF (b >= ORD("a")) & (b <= ORD("f")) THEN n := b - ORD("a") + 10
+  ELSIF (b >= ORD("A")) & (b <= ORD("F")) THEN n := b - ORD("A") + 10 END
+RETURN n
+END HexDigit;
+
+(* ---- Events ---- *)
+
+PROCEDURE Emit(VAR r: Reader; VAR ev: Event; kind, offset, count: INTEGER): INTEGER;
+VAR e: Event;
+BEGIN
+  e.kind := kind; e.offset := offset; e.count := count; e.depth := r.depth; e.boolean := (kind = Boolean) & (r.word = 0);
+  e.complete := r.next = AtEnd; ev := e
+RETURN Ready
+END Emit;
+
+(* A value is complete. *)
+PROCEDURE Ended(VAR r: Reader);
+BEGIN r.mode := Between; IF r.depth = 0 THEN r.next := AtEnd ELSE r.next := AtComma END
+END Ended;
+
+PROCEDURE EndToken(VAR r: Reader; VAR ev: Event; kind: INTEGER): INTEGER;
+VAR count: INTEGER;
+BEGIN count := r.used; Ended(r); r.used := 0
+RETURN Emit(r, ev, kind, r.first, count)
+END EndToken;
+
+PROCEDURE Open(VAR r: Reader; VAR stack: ARRAY OF BYTE; VAR ev: Event; map: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF r.depth = r.limits.depth THEN status := Wrong(r, TooDeep)
+  ELSE
+    SetMap(stack, r.depth, map);
+    IF map THEN r.next := AtFirstKey; status := Emit(r, ev, Map, r.offset - 1, 0)
+    ELSE r.next := AtFirst; status := Emit(r, ev, Array, r.offset - 1, 0) END;
+    INC(r.depth)
+  END
+RETURN status
+END Open;
+
+PROCEDURE Close(VAR r: Reader; VAR ev: Event; kind: INTEGER): INTEGER;
+BEGIN DEC(r.depth); Ended(r)
+RETURN Emit(r, ev, kind, r.offset - 1, 0)
+END Close;
+
+(* ---- Between the tokens ---- *)
+
+PROCEDURE BeginText(VAR r: Reader; key: BOOLEAN);
+BEGIN r.mode := InText; r.key := key; r.first := r.offset - 1; r.used := 0; r.more := 0; r.high := 0
+END BeginText;
+
+PROCEDURE BeginValue(VAR r: Reader; VAR stack, scratch: ARRAY OF BYTE; VAR ev: Event; b: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := NeedMore;
+  IF b = ORD("{") THEN status := Open(r, stack, ev, TRUE)
+  ELSIF b = ORD("[") THEN status := Open(r, stack, ev, FALSE)
+  ELSIF b = 34 THEN BeginText(r, FALSE)
+  ELSIF (b = ORD("-")) OR IsDigit(b) THEN
+    r.first := r.offset - 1; r.mode := InNumber; r.used := 1;
+    IF b = ORD("-") THEN r.part := Sign ELSIF b = ORD("0") THEN r.part := Zero ELSE r.part := Whole END;
+    IF LEN(scratch) = 0 THEN status := Wrong(r, TooLarge) ELSE scratch[0] := b END
+  ELSIF (b = ORD("t")) OR (b = ORD("f")) OR (b = ORD("n")) THEN
+    r.first := r.offset - 1; r.mode := InWord; r.used := 0; r.letter := 1;
+    IF b = ORD("t") THEN r.word := 0 ELSIF b = ORD("f") THEN r.word := 1 ELSE r.word := 2 END
+  ELSE status := Wrong(r, Syntax) END
+RETURN status
+END BeginValue;
+
+PROCEDURE MarkByte(i: INTEGER): INTEGER;
+VAR b: INTEGER;
+BEGIN CASE i OF 0: b := 0EFH | 1: b := 0BBH | 2: b := 0BFH ELSE b := -1 END
+RETURN b
+END MarkByte;
+
+PROCEDURE Structure(VAR r: Reader; VAR stack, scratch: ARRAY OF BYTE; VAR ev: Event; b: INTEGER): INTEGER;
+VAR status: INTEGER; map: BOOLEAN;
+BEGIN
+  status := NeedMore;
+  IF IsBlank(b) & ((r.mark = 0) OR (r.mark = 3)) THEN (* nothing *)
+  ELSIF (r.offset - 1 = r.mark) & (b = MarkByte(r.mark)) THEN INC(r.mark)       (* a byte order mark at the very start *)
+  ELSIF (r.mark = 1) OR (r.mark = 2) THEN status := Fail(r, Syntax, 0)
+  ELSE
+    CASE r.next OF
+      AtValue: status := BeginValue(r, stack, scratch, ev, b)
+    | AtFirst: IF b = ORD("]") THEN status := Close(r, ev, ArrayEnd) ELSE status := BeginValue(r, stack, scratch, ev, b) END
+    | AtFirstKey, AtKey:
+        IF b = 34 THEN BeginText(r, TRUE)
+        ELSIF (b = ORD("}")) & (r.next = AtFirstKey) THEN status := Close(r, ev, MapEnd)
+        ELSE status := Wrong(r, Syntax) END
+    | AtColon: IF b = ORD(":") THEN r.next := AtValue ELSE status := Wrong(r, Syntax) END
+    | AtComma:
+        map := IsMap(stack, r.depth - 1);
+        IF b = ORD(",") THEN IF map THEN r.next := AtKey ELSE r.next := AtValue END
+        ELSIF map & (b = ORD("}")) THEN status := Close(r, ev, MapEnd)
+        ELSIF ~map & (b = ORD("]")) THEN status := Close(r, ev, ArrayEnd)
+        ELSE status := Wrong(r, Syntax) END
+    | AtEnd: status := Wrong(r, Trailing)
+    END
+  END
+RETURN status
+END Structure;
+
+(* ---- Inside a token ---- *)
+
+PROCEDURE Store(VAR r: Reader; VAR scratch: ARRAY OF BYTE; b: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN status := NeedMore; IF r.used >= LEN(scratch) THEN status := Wrong(r, TooLarge) ELSE scratch[r.used] := b; INC(r.used) END
+RETURN status
+END Store;
+
+(* The first byte of a character that is not ASCII. *)
+PROCEDURE Lead(VAR r: Reader; VAR scratch: ARRAY OF BYTE; b: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  r.low := 80H; r.highest := 0BFH;   (* LIMITS.md#fixed-by-the-standard *)
+  IF (b >= 0C2H) & (b <= 0DFH) THEN r.more := 1
+  ELSIF (b >= 0E0H) & (b <= 0EFH) THEN r.more := 2; IF b = 0E0H THEN r.low := 0A0H ELSIF b = 0EDH THEN r.highest := 9FH END
+  ELSIF (b >= 0F0H) & (b <= 0F4H) THEN r.more := 3; IF b = 0F0H THEN r.low := 90H ELSIF b = 0F4H THEN r.highest := 8FH END END;
+  IF r.more = 0 THEN status := Wrong(r, InvalidUTF8) ELSE status := Store(r, scratch, b) END
+RETURN status
+END Lead;
+
+PROCEDURE TextByte(VAR r: Reader; VAR scratch: ARRAY OF BYTE; VAR ev: Event; b: INTEGER): INTEGER;
+VAR status, count: INTEGER;
+BEGIN
+  IF r.more > 0 THEN
+    IF (b < r.low) OR (b > r.highest) THEN status := Wrong(r, InvalidUTF8)
+    ELSE DEC(r.more); r.low := 80H; r.highest := 0BFH; status := Store(r, scratch, b) END   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF b = 34 THEN
+    IF r.key THEN r.mode := Between; r.next := AtColon; count := r.used; r.used := 0; status := Emit(r, ev, Key, r.first, count)
+    ELSE status := EndToken(r, ev, String) END
+  ELSIF b = ORD("\\") THEN r.mode := InEscape; status := NeedMore
+  ELSIF b < 32 THEN status := Wrong(r, Syntax)
+  ELSIF b < 128 THEN status := Store(r, scratch, b)
+  ELSE status := Lead(r, scratch, b) END
+RETURN status
+END TextByte;
+
+(* The byte after a backslash. *)
+PROCEDURE EscapeByte(VAR r: Reader; VAR scratch: ARRAY OF BYTE; b: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  r.mode := InText;
+  IF (b = 34) OR (b = ORD("\\")) OR (b = ORD("/")) THEN status := Store(r, scratch, b)
+  ELSIF b = ORD("b") THEN status := Store(r, scratch, 8)
+  ELSIF b = ORD("t") THEN status := Store(r, scratch, 9)
+  ELSIF b = ORD("n") THEN status := Store(r, scratch, 10)
+  ELSIF b = ORD("f") THEN status := Store(r, scratch, 12)
+  ELSIF b = ORD("r") THEN status := Store(r, scratch, 13)
+  ELSIF b = ORD("u") THEN r.mode := InHex; r.digits := 0; r.code := 0; status := NeedMore
+  ELSE status := Wrong(r, Syntax) END
+RETURN status
+END EscapeByte;
+
+(* A digit after \u. Half of a surrogate pair is no character, so it is refused without the other half. *)
+PROCEDURE HexByte(VAR r: Reader; VAR scratch: ARRAY OF BYTE; b: INTEGER): INTEGER;
+VAR status, n: INTEGER;
+BEGIN
+  status := NeedMore; n := HexDigit(b);
+  IF n < 0 THEN status := Wrong(r, Syntax)
+  ELSE
+    r.code := 16 * r.code + n; INC(r.digits);
+    IF r.digits = 4 THEN   (* LIMITS.md#fixed-by-the-standard *)
+      IF (r.high = 0) & (r.code >= 0D800H) & (r.code <= 0DBFFH) THEN r.high := r.code; r.mode := WantSlash   (* LIMITS.md#fixed-by-the-standard *)
+      ELSIF (r.high # 0) # ((r.code >= 0DC00H) & (r.code <= 0DFFFH)) THEN status := Wrong(r, Syntax)   (* LIMITS.md#fixed-by-the-standard *)
+      ELSE
+        IF r.high # 0 THEN r.code := 10000H + (r.high - 0D800H) * 1024 + r.code - 0DC00H; r.high := 0 END;
+        r.mode := InText;
+        IF UTF8.Width(r.code) > LEN(scratch) - r.used THEN status := Wrong(r, TooLarge)
+        ELSE ASSERT(UTF8.Encode(scratch, r.used, r.code) = UTF8.Ok) END
+      END
+    END
+  END
+RETURN status
+END HexByte;
+
+PROCEDURE IsNumber(part: INTEGER): BOOLEAN;
+RETURN (part = Zero) OR (part = Whole) OR (part = Fraction) OR (part = ExponentDigits)
+END IsNumber;
+
+(* The part of a number that it is in after b, or 0 if b does not belong there. *)
+PROCEDURE NextPart(part, b: INTEGER): INTEGER;
+VAR next: INTEGER;
+BEGIN
+  next := 0;
+  IF part = 0 THEN IF b = ORD("-") THEN next := Sign ELSIF b = ORD("0") THEN next := Zero ELSIF IsDigit(b) THEN next := Whole END
+  ELSIF IsDigit(b) THEN
+    CASE part OF
+      Sign: IF b = ORD("0") THEN next := Zero ELSE next := Whole END
+    | Zero: next := 0
+    | Whole: next := Whole
+    | Point, Fraction: next := Fraction
+    | Exponent, ExponentSign, ExponentDigits: next := ExponentDigits
+    END
+  ELSIF b = ORD(".") THEN IF (part = Zero) OR (part = Whole) THEN next := Point END
+  ELSIF (b = ORD("e")) OR (b = ORD("E")) THEN IF (part = Zero) OR (part = Whole) OR (part = Fraction) THEN next := Exponent END
+  ELSIF (b = ORD("+")) OR (b = ORD("-")) THEN IF part = Exponent THEN next := ExponentSign END END
+RETURN next
+END NextPart;
+
+PROCEDURE EndNumber(VAR r: Reader; VAR ev: Event): INTEGER;
+VAR kind: INTEGER;
+BEGIN kind := Float; IF (r.part = Zero) OR (r.part = Whole) THEN kind := Integer END
+RETURN EndToken(r, ev, kind)
+END EndNumber;
+
+PROCEDURE NumberByte(VAR r: Reader; VAR scratch: ARRAY OF BYTE; b: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN r.part := NextPart(r.part, b); IF r.part = 0 THEN status := Wrong(r, Syntax) ELSE status := Store(r, scratch, b) END
+RETURN status
+END NumberByte;
+
+PROCEDURE LetterOf(word, i: INTEGER): INTEGER;
+VAR s: ARRAY 6 OF CHAR;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN IF word = 0 THEN s := "true" ELSIF word = 1 THEN s := "false" ELSE s := "null" END
+RETURN ORD(s[i])
+END LetterOf;
+
+PROCEDURE WordByte(VAR r: Reader; VAR ev: Event; b: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := NeedMore;
+  IF b # LetterOf(r.word, r.letter) THEN status := Wrong(r, Syntax)
+  ELSE
+    INC(r.letter);
+    IF LetterOf(r.word, r.letter) = 0 THEN IF r.word = 2 THEN status := EndToken(r, ev, Null) ELSE status := EndToken(r, ev, Boolean) END END
+  END
+RETURN status
+END WordByte;
+
+(* ---- The input ---- *)
+
+(* Plain letters of a string, many at once. What stops it is for TextByte. *)
+PROCEDURE Run(VAR r: Reader; VAR scratch: ARRAY OF BYTE; data: ARRAY OF BYTE; VAR at: INTEGER; end: INTEGER);
+VAR i, b, used: INTEGER;
+BEGIN
+  IF end - at > LEN(scratch) - r.used THEN end := at + LEN(scratch) - r.used END;
+  IF end - at > r.limits.root - r.offset THEN end := at + r.limits.root - r.offset END;
+  i := at; used := r.used; b := 32;
+  WHILE (i < end) & (b # 0) DO
+    b := data[i]; IF (b < 32) OR (b = 34) OR (b = 92) OR (b >= 128) THEN b := 0 ELSE scratch[used] := b; INC(used); INC(i) END
+  END;
+  INC(r.offset, i - at); at := i; r.used := used
+END Run;
+
+(* The input is used up, and no more will come. *)
+PROCEDURE AtLast(VAR r: Reader; VAR ev: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (r.mode = InNumber) & IsNumber(r.part) THEN status := EndNumber(r, ev)
+  ELSIF (r.mode = Between) & (r.next = AtEnd) THEN r.state := Done; status := End
+  ELSIF (r.mark = 1) OR (r.mark = 2) THEN status := Fail(r, Syntax, 0)
+  ELSIF (r.mode = Between) & (r.next = AtValue) & (r.depth = 0) THEN status := Fail(r, Empty, r.offset)
+  ELSE status := Fail(r, Truncated, r.offset) END
+RETURN status
+END AtLast;
+
+PROCEDURE Step(VAR r: Reader; VAR stack, scratch: ARRAY OF BYTE; data: ARRAY OF BYTE; VAR remaining: Bytes.Range; final: BOOLEAN;
+               VAR ev: Event): INTEGER;
+VAR status, at, end, b: INTEGER;
+BEGIN
+  IF (r.state = Idle) OR (r.state = Failed) THEN status := InvalidState
+  ELSIF (remaining.start < 0) OR (remaining.count < 0) OR (remaining.start > LEN(data)) OR (remaining.count > LEN(data) - remaining.start) THEN
+    status := InvalidRange
+  ELSIF r.state = Done THEN status := End; IF remaining.count > 0 THEN status := InvalidState END
+  ELSE
+    status := NeedMore; at := remaining.start; end := at + remaining.count;
+    WHILE (at < end) & (status = NeedMore) DO
+      IF (r.mode = InText) & (r.more = 0) THEN Run(r, scratch, data, at, end) END;
+      IF at < end THEN
+        b := data[at];
+        IF (r.mode = InNumber) & IsNumber(r.part) & (IsBlank(b) OR (b = ORD(",")) OR (b = ORD("]")) OR (b = ORD("}"))) THEN
+          status := EndNumber(r, ev)                               (* b comes after the number *)
+        ELSIF r.offset = r.limits.root THEN status := Fail(r, TooLarge, r.offset)
+        ELSE
+          INC(at); INC(r.offset);
+          CASE r.mode OF
+            Between: status := Structure(r, stack, scratch, ev, b)
+          | InText: status := TextByte(r, scratch, ev, b)
+          | InEscape: status := EscapeByte(r, scratch, b)
+          | InHex: status := HexByte(r, scratch, b)
+          | WantSlash: IF b = ORD("\\") THEN r.mode := WantU ELSE status := Wrong(r, Syntax) END
+          | WantU: IF b = ORD("u") THEN r.mode := InHex; r.digits := 0; r.code := 0 ELSE status := Wrong(r, Syntax) END
+          | InNumber: status := NumberByte(r, scratch, b)
+          | InWord: status := WordByte(r, ev, b)
+          END
+        END
+      END
+    END;
+    remaining.start := at; remaining.count := end - at;
+    IF (status = NeedMore) & final THEN status := AtLast(r, ev) END
+  END
+RETURN status
+END Step;
+
+(** Read the next event from the bytes `data[remaining]`, and move `remaining` past it. Set `final` when no more input will come after
+    these bytes.
+
+    Ready: `ev` is the event. If it is a key, a string or a number, its bytes are in `scratch` from 0 on.
+    NeedMore: all bytes were used and the event is not whole yet. Fill `data` anew and call again, with the same `scratch`, unchanged:
+    it can hold the beginning of a string.
+    End: the value is whole, and nothing but blanks came after it. This comes only with `final`.
+    Empty: there was nothing but blanks. This comes only with `final` too.
+    InvalidRange: `remaining` is outside `data`. Nothing has changed, and you can go on.
+    Everything else ends the stream, and `ErrorAt` says where. After that only a Reset helps.
+
+    `scratch` has to be as long as the longest key, string or number that you accept. It must be another array than `data`. `ev` changes
+    only on Ready. A key that is there twice is not noticed here; JSON.Document refuses it. A byte order mark at the start is skipped. *)
+PROCEDURE Next*(VAR r: Reader; VAR scratch: ARRAY OF BYTE; data: ARRAY OF BYTE; VAR remaining: Bytes.Range; final: BOOLEAN;
+                VAR ev: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN IF r.deep THEN status := InvalidState ELSE status := Step(r, r.stack, scratch, data, remaining, final, ev) END
+RETURN status
+END Next;
+
+(** Is the key or the string of this event `text`? `scratch` is the array from `Next`, unchanged since: `IsText(ev, scratch, "port"::bytes)`.
+    FALSE for every other kind of event. For a key or a string alone look at ev.kind first.
+
+    The bytes of UTF-8 are compared, all of `text` with all of the key or string as it is after its escapes: "\u0070ort" is "port". Nothing is
+    folded: capital letters count, and é as one character is another text than e with an accent after it.
+    A key and a string are always whole in `scratch`, also if the input came in many pieces. *)
+PROCEDURE IsText*(ev: Event; scratch, text: ARRAY OF BYTE): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := ((ev.kind = Key) OR (ev.kind = String)) & (ev.count = LEN(text)); i := 0;
+  WHILE same & (i < LEN(text)) DO same := scratch[i] = text[i]; INC(i) END
+RETURN same
+END IsText;
+
+(** The same after `ResetWithStack`. Give the same `stack` to every call, unchanged. InvalidState if it is shorter than it has to be for
+    the limit `depth`. *)
+PROCEDURE NextWithStack*(VAR r: Reader; VAR stack, scratch: ARRAY OF BYTE; data: ARRAY OF BYTE; VAR remaining: Bytes.Range;
+                         final: BOOLEAN; VAR ev: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~r.deep OR ((r.limits.depth - 1) DIV 8 >= LEN(stack)) THEN status := InvalidState
+  ELSE status := Step(r, stack, scratch, data, remaining, final, ev) END
+RETURN status
+END NextWithStack;
+END JSON.

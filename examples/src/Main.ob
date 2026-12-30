@@ -1,0 +1,18 @@
+MODULE Main;
+IMPORT JSON := JSON.Document, Console := IO.Console;
+
+PROCEDURE main(): INTEGER;
+VAR doc: JSON.Value; err: JSON.Error; status, ignored: INTEGER;
+BEGIN
+  status := JSON.Parse("""
+    {"name": "Ada", "age": 36}
+    """, doc, err);
+  IF status # JSON.Ok THEN ignored := Console.PrintLine(JSON.Explain(err))
+  ELSE
+    ignored := Console.PrintLine(JSON.TextOr(doc, "name", "nobody"));
+    status := JSON.SetInt(doc, "age", JSON.IntOr(doc, "age", 0) + 1);
+    ignored := Console.PrintLine(JSON.Format(doc))
+  END
+RETURN status
+END main;
+END Main.

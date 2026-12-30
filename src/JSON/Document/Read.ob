@@ -1,0 +1,317 @@
+MODULE JSON.Document;
+(* From the events of JSON to a document, and from its errors to a place and a
+   sentence. *)
+IMPORT Bytes, J := JSON, Math, UTF8 := Text.UTF8;
+
+CONST WindowSize = 4096;   (* LIMITS.md#blocks-for-copying *)
+
+TYPE
+  ReadJob = RECORD (Job)
+    data: BYTES; limits: Limits; width: INTEGER;
+    built: BOOLEAN;            (* It is of a Builder: places are of no use, but the path of a mistake is. *)
+    doc: Value; err: Error
+  END;
+
+  (* The line and column of the byte at seen. *)
+  Cursor = RECORD seen, line, column: INTEGER END;
+
+(* ---- Places ---- *)
+
+(* Go on to the byte at to. text has the input from base on. *)
+PROCEDURE Advance(VAR c: Cursor; text: ARRAY OF BYTE; base, to: INTEGER);
+VAR i, b, line, column: INTEGER;
+BEGIN
+  line := c.line; column := c.column;
+  FOR i := c.seen - base TO to - base - 1 DO
+    b := text[i]; IF b = 10 THEN INC(line); column := 1 ELSIF (b < 128) OR (b >= 192) THEN INC(column) END
+  END;
+  c.line := line; c.column := column; c.seen := Math.Max(c.seen, to)
+END Advance;
+
+PROCEDURE Blame(VAR err: Error; code, reason, offset, line, column: INTEGER);
+BEGIN err.code := code; err.reason := reason; err.offset := offset; err.line := line; err.column := column
+END Blame;
+
+(* ---- What is wrong ---- *)
+
+PROCEDURE IsDigit(b: INTEGER): BOOLEAN;
+RETURN (b >= 48) & (b <= 57)
+END IsDigit;
+
+PROCEDURE IsBlank(b: INTEGER): BOOLEAN;
+RETURN (b = 32) OR (b = 9) OR (b = 10) OR (b = 13)
+END IsBlank;
+
+PROCEDURE IsLetter(b: INTEGER): BOOLEAN;
+RETURN (b >= 65) & (b <= 90) OR (b >= 97) & (b <= 122)
+END IsLetter;
+
+PROCEDURE ByteAt(text: ARRAY OF BYTE; size, at: INTEGER): INTEGER;
+VAR b: INTEGER;
+BEGIN b := -1; IF at < size THEN b := text[at] END
+RETURN b
+END ByteAt;
+
+(* The byte at is no character of UTF-8. *)
+PROCEDURE IsBroken(text: ARRAY OF BYTE; size, at: INTEGER): BOOLEAN;
+VAR rest: Bytes.Range; scalar: INTEGER; broken: BOOLEAN;
+BEGIN
+  broken := FALSE; rest.start := at; rest.count := size - at;
+  IF rest.count > 0 THEN broken := UTF8.Next(text, rest, scalar) # UTF8.Ok END
+RETURN broken
+END IsBroken;
+
+PROCEDURE IsHex(b: INTEGER): BOOLEAN;
+RETURN IsDigit(b) OR (b >= 65) & (b <= 70) OR (b >= 97) & (b <= 102)
+END IsHex;
+
+(* What may follow a backslash. *)
+PROCEDURE IsEscape(b: INTEGER): BOOLEAN;
+RETURN (b = 34) OR (b = 92) OR (b = 47) OR (b = 98) OR (b = 102) OR (b = 110) OR (b = 114) OR (b = 116) OR (b = 117)
+END IsEscape;
+
+(* Why the string at start is wrong at the byte at. *)
+PROCEDURE StringReason(text: ARRAY OF BYTE; start, at: INTEGER): INTEGER;
+VAR i, reason: INTEGER;
+BEGIN
+  i := start + 1; reason := HalfPair;
+  WHILE i < at DO                                  (* i is where a character or an escape starts *)
+    IF text[i] # ORD("\\") THEN INC(i)
+    ELSIF i + 1 = at THEN IF ~IsEscape(text[at]) THEN reason := BadEscape END; i := at
+    ELSIF text[i + 1] # ORD("u") THEN INC(i, 2)
+    ELSIF at <= i + 5 THEN IF ~IsHex(text[at]) THEN reason := BadHex END; i := at
+    ELSE INC(i, 6) END
+  END;
+  IF text[at] < 32 THEN reason := Control END
+RETURN reason
+END StringReason;
+
+(* These three letters stand at the byte at. *)
+PROCEDURE Spells(text: ARRAY OF BYTE; size, at: INTEGER; a, b, c: CHAR): BOOLEAN;
+RETURN (ByteAt(text, size, at) = ORD(a)) & (ByteAt(text, size, at + 1) = ORD(b)) & (ByteAt(text, size, at + 2) = ORD(c))
+END Spells;
+
+(* The token at start has the first wrong byte at. *)
+PROCEDURE TokenReason(text: ARRAY OF BYTE; size, start, at: INTEGER): INTEGER;
+VAR first, reason: INTEGER;
+BEGIN
+  first := text[start];
+  IF first = ORD("\"") THEN reason := StringReason(text, start, at)
+  ELSIF IsLetter(first) THEN
+    reason := WantWord; IF Spells(text, size, start, "n", "a", "n") THEN reason := NotFinite END
+  ELSIF IsDigit(text[at]) THEN reason := LeadingZero
+  ELSIF (first = ORD("-")) & (at = start + 1) & Spells(text, size, at, "I", "n", "f") THEN reason := NotFinite
+  ELSIF IsDigit(text[at - 1]) THEN reason := BadNumber
+  ELSE reason := WantDigit END
+RETURN reason
+END TokenReason;
+
+PROCEDURE IsMark(text: ARRAY OF BYTE; size, at: INTEGER): BOOLEAN;
+RETURN (ByteAt(text, size, at) = 0EFH) & (ByteAt(text, size, at + 1) = 0BBH) & (ByteAt(text, size, at + 2) = 0BFH)   (* LIMITS.md#fixed-by-the-standard *)
+END IsMark;
+
+(* No value or key can start with the byte at. *)
+PROCEDURE StartReason(text: ARRAY OF BYTE; size, at: INTEGER; want: INTEGER): INTEGER;
+VAR b, reason: INTEGER;
+BEGIN
+  b := text[at]; reason := want;
+  IF IsMark(text, size, at) THEN reason := Mark
+  ELSIF (b = ORD("'")) & ((want = WantValue) OR (want = WantKey)) THEN reason := SingleQuote
+  ELSIF (b = ORD("/")) OR (b = ORD("#")) THEN reason := Comment
+  ELSIF want = WantValue THEN
+    IF Spells(text, size, at, "N", "a", "N") OR Spells(text, size, at, "I", "n", "f") THEN reason := NotFinite
+    ELSIF b = ORD("+") THEN reason := PlusSign
+    ELSIF b = ORD(".") THEN reason := WantDigit
+    ELSIF IsLetter(b) THEN reason := WantWord END
+  END
+RETURN reason
+END StartReason;
+
+(* The reader stopped at the byte at with Syntax or Truncated. last is the end
+   of the last event, and event its kind. *)
+PROCEDURE Explore(VAR err: Error; t: Tree; items: ARRAY OF Item; text: ARRAY OF BYTE; size, last, event: INTEGER; at: INTEGER;
+                  VAR c: Cursor);
+VAR i, sign, reason, code: INTEGER; map: BOOLEAN;
+BEGIN
+  (* Go to the start of what is wrong, over at most one comma or colon. *)
+  i := last; sign := 0; map := InMap(t, items);
+  WHILE (i < at) & (IsBlank(text[i]) OR (text[i] = ORD(",")) OR (text[i] = ORD(":"))) DO
+    IF text[i] > 32 THEN sign := text[i] END; INC(i)
+  END;
+  code := Syntax;
+  IF at = size THEN                                (* the text ends too early *)
+    IF i < size THEN
+      reason := CutShort; IF text[i] = 34 THEN reason := OpenString END;
+      Advance(c, text, 0, i); Blame(err, code, reason, i, c.line, c.column)
+    ELSIF t.open < 0 THEN Advance(c, text, 0, size); Blame(err, code, Nothing, size, c.line, c.column)
+    ELSE
+      reason := OpenArray; IF map THEN reason := OpenObject END;
+      Blame(err, code, reason, items[t.open].first, items[t.open].order, items[t.open].spare)
+    END;
+    err.cut := TRUE
+  ELSE
+    IF i < at THEN reason := TokenReason(text, size, i, at)
+    ELSIF (t.open < 0) & (event # 0) THEN reason := StartReason(text, size, at, WantEnd)
+    ELSIF event = J.Key THEN
+      reason := WantColon; IF sign # 0 THEN reason := StartReason(text, size, at, WantValue) END
+    ELSIF map THEN
+      IF (event = J.Map) OR (sign # 0) THEN reason := StartReason(text, size, at, WantKey)
+      ELSE reason := StartReason(text, size, at, WantBrace) END;
+      IF (sign # 0) & (text[at] = ORD("}")) THEN reason := LastKey END
+    ELSIF (t.open < 0) OR (event = J.Array) OR (sign # 0) THEN
+      reason := StartReason(text, size, at, WantValue);
+      IF (sign # 0) & (text[at] = ORD("]")) THEN reason := LastComma END
+    ELSE reason := StartReason(text, size, at, WantComma) END;
+    IF (text[at] >= 128) & (reason # Mark) & IsBroken(text, size, at) THEN code := InvalidUTF8; reason := NoReason END;
+    Advance(c, text, 0, at); Blame(err, code, reason, at, c.line, c.column)
+  END
+END Explore;
+
+PROCEDURE BlameTwins(VAR err: Error; text: ARRAY OF BYTE; items: ARRAY OF Item; second, first: INTEGER);
+BEGIN
+  Blame(err, Duplicate, Twice, items[second].at, items[second].line, items[second].column); err.cut := FALSE; err.path := "";
+  err.key := PathOf(text, items, second); err.firstLine := items[first].line; err.firstColumn := items[first].column
+END BlameTwins;
+
+(* Equal keys come before any other error, but an object that has not ended was
+   not searched for them. After Turn. *)
+PROCEDURE SearchOpen(VAR err: Error; VAR t: Tree; text: ARRAY OF BYTE; VAR items: ARRAY OF Item);
+VAR at, inner, from, count: INTEGER;
+BEGIN
+  at := 0; IF t.open < 0 THEN at := -1 END; t.second := -1;
+  WHILE at >= 0 DO
+    inner := items[at].count;
+    IF items[at].kind = Map THEN
+      from := at + 1; count := t.waiting - from; IF inner >= 0 THEN count := inner + 1 - from END;
+      Sort(text, items, from, count); FindTwins(t, text, items, from, count);
+      IF t.second >= 0 THEN inner := -1; BlameTwins(err, text, items, t.second, t.first) END
+    END;
+    at := inner
+  END
+END SearchOpen;
+
+(* ---- The document ---- *)
+
+(* The text of an event always ends before the reader is, because it is never
+   longer than in the input. So it can replace input that has been read. *)
+PROCEDURE Keep(VAR t: Tree; VAR text: ARRAY OF BYTE; stage: ARRAY OF BYTE; count: INTEGER);
+VAR i, used: INTEGER;
+BEGIN
+  used := t.used;
+  FOR i := 0 TO count - 1 DO text[used + i] := stage[i] END;
+  t.used := used + count
+END Keep;
+
+(* The reader works on a window of the input: getting at an array that was
+   made with NEW takes longer. The second array of nodes is its stack: it has
+   more bits than there are values. *)
+PROCEDURE ReadNodes(VAR job: Job; VAR text, stage: ARRAY OF BYTE; VAR items: ARRAY OF Item; VAR nodes, stack: ARRAY OF BYTE);
+VAR r: J.Reader; e: J.Event; t: Tree; c: Cursor; limits: J.Limits;
+    window: ARRAY WindowSize OF BYTE; base: INTEGER; live: Bytes.Range;   (* text[base] is window[0] *)
+    size, last, event, status, entries, start, i, line, column: INTEGER; fine, value, unique, built: BOOLEAN;
+
+  (* Count lines and columns up to a byte before the end of the window. *)
+  PROCEDURE Reach(to: INTEGER);
+  BEGIN
+    IF c.seen < base THEN Advance(c, text, 0, Math.Min(to, base)) END;
+    IF to > base THEN Advance(c, window, base, to) END
+  END Reach;
+
+  (* The next event, or End, or what is wrong. *)
+  PROCEDURE Step;
+  VAR i, end: INTEGER;
+  BEGIN
+    REPEAT
+      end := base + live.start + live.count;
+      IF (live.count = 0) & (end < size) THEN
+        base := end; live.start := 0; live.count := Math.Min(WindowSize, size - base);
+        FOR i := 0 TO live.count - 1 DO window[i] := text[base + i] END; end := base + live.count
+      END;
+      status := J.NextWithStack(r, stack, stage, window, live, end = size, e)
+    UNTIL status # J.NeedMore
+  END Step;
+
+BEGIN
+  size := LEN(job(ReadJob).data); unique := ~job(ReadJob).limits.duplicates; built := job(ReadJob).built;
+  limits.depth := Math.Min(job(ReadJob).limits.depth, 8 * LEN(stack)); limits.root := size + 1; ASSERT(J.ResetWithStack(r, stack, limits));
+  c.line := 1; c.column := 1; c.seen := 0; base := 0; live.start := 0; live.count := 0; last := 0; event := 0; entries := 0; fine := TRUE;
+  Plant(t, job(ReadJob).width);
+  IF IsMark(text, size, 0) THEN c.seen := 3; last := 3 END;   (* LIMITS.md#fixed-by-the-standard *)
+  REPEAT
+    Step;
+    IF status = J.Ready THEN
+      Reach(e.offset);
+      value := (e.kind # J.Key) & (e.kind # J.MapEnd) & (e.kind # J.ArrayEnd);
+      IF value THEN
+        INC(entries); fine := entries <= job(ReadJob).limits.entries;
+        IF ~fine THEN Blame(job(ReadJob).err, TooLarge, ManyEntries, e.offset, c.line, c.column) END
+      END;
+      IF fine THEN
+        IF (e.kind = J.Key) OR value & ~InMap(t, items) THEN
+          t.next.line := c.line; t.next.column := c.column; t.next.at := e.offset; t.next.key := t.used; t.next.size := 0;
+          IF built THEN t.next.line := 0; t.next.column := 0 END
+        END;
+        (* Count the lines and columns of the input before its place is used. *)
+        line := c.line; column := c.column; Reach(base + live.start); start := t.used;
+        CASE e.kind OF
+          J.Key: Keep(t, text, stage, e.count); t.next.size := e.count
+        | J.String, J.Integer, J.Float: Keep(t, text, stage, e.count); Add(t, items, e.kind, start, e.count)
+        | J.Boolean: Add(t, items, Boolean, 0, ORD(e.boolean))
+        | J.Null: Add(t, items, Null, 0, 0)
+        | J.Map, J.Array:
+          Open(t, items, e.kind);
+          (* Until it ends, these fields say where the bracket is. *)
+          i := t.open; items[i].first := e.offset; items[i].order := line; items[i].spare := column
+        | J.MapEnd, J.ArrayEnd: fine := Close(t, text, items, nodes, unique)
+        END;
+        last := base + live.start; event := e.kind
+      END
+    ELSIF status # J.End THEN
+      fine := FALSE;
+      IF (status = J.Syntax) OR (status = J.Truncated) OR (status = J.Empty) OR (status = J.Trailing) THEN
+        Explore(job(ReadJob).err, t, items, text, size, last, event, J.ErrorAt(r), c)
+      ELSE
+        Advance(c, text, 0, J.ErrorAt(r)); Blame(job(ReadJob).err, InvalidUTF8, NoReason, J.ErrorAt(r), c.line, c.column);
+        IF status = J.TooDeep THEN job(ReadJob).err.code := TooLarge; job(ReadJob).err.reason := TooDeep END
+      END
+    END
+  UNTIL (status = J.End) OR ~fine;
+  IF fine THEN Finished(t, text, items, nodes, job(ReadJob).doc)
+  ELSE
+    Turn(t, items); IF built & (t.open >= 0) THEN job(ReadJob).err.path := PathOf(text, items, t.open) END;
+    IF unique THEN SearchOpen(job(ReadJob).err, t, text, items) END
+  END;
+  job.done := TRUE
+END ReadNodes;
+
+(* Each value but the first one has a comma, a bracket or a brace before it.
+   Those in strings do not count, or a long text would take room for nothing. *)
+PROCEDURE CountValues(text: ARRAY OF BYTE; size: INTEGER): INTEGER;
+VAR i, b, count: INTEGER; inside: BOOLEAN;
+BEGIN
+  count := 1; inside := FALSE; i := 0;
+  WHILE i < size DO
+    b := text[i]; INC(i);
+    IF b = 34 THEN inside := ~inside
+    ELSIF inside THEN IF b = 92 THEN INC(i) END
+    ELSIF (b = ORD(",")) OR (b = ORD("[")) OR (b = ORD("{")) THEN INC(count) END
+  END
+RETURN count
+END CountValues;
+
+PROCEDURE ReadText(VAR job: Job; VAR text, stage: ARRAY OF BYTE; VAR items: ARRAY OF Item; VAR a, b: ARRAY OF BYTE);
+VAR count: INTEGER;
+BEGIN
+  a := job(ReadJob).data; count := Math.Min(CountValues(a, LEN(job(ReadJob).data)), job(ReadJob).limits.entries);
+  job(ReadJob).width := WidthFor(job(ReadJob).limits.bytes, count); WithNodes(count, job(ReadJob).width, job, a, b, ReadNodes)
+END ReadText;
+
+(* The limits are valid and the data is within them. doc changes only on Ok.
+   err is always set anew. *)
+PROCEDURE Read(data: BYTES; limits: Limits; built: BOOLEAN; VAR doc: Value; VAR err: Error);
+VAR job: ReadJob;
+BEGIN
+  Refuse(job.err, Ok, NoReason); job.data := data; job.limits := limits; job.built := built; WithText(LEN(data), job, ReadText);
+  IF ~job.done THEN Refuse(err, NoSpace, NoReason) ELSE err := job.err; IF err.code = Ok THEN doc := job.doc END END
+END Read;
+END JSON.Document.

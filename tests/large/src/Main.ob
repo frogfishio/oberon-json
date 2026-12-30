@@ -1,0 +1,91 @@
+(* Wide, deep and long documents. A lookup or a check that goes through all
+   keys each time would take minutes here. *)
+MODULE Main;
+IMPORT Console := IO.Console, JSON := JSON.Document, Text;
+
+CONST Many = 30000;
+
+(* Keys in rising, falling and mixed order, with a long common start. *)
+VAR oops: JSON.Error;
+
+PROCEDURE Name(way, i: INTEGER): STRING;
+VAR n: INTEGER;
+BEGIN
+  IF way = 0 THEN n := 1000000 + i ELSIF way = 1 THEN n := 1000000 + Many - i ELSE n := 1000000 + (i * 7919) MOD Many + ORD(way = 3) * i * Many END
+RETURN "the same start of every key " + Text.FromInt(n)
+END Name;
+
+PROCEDURE Wide(way: INTEGER);
+VAR b: JSON.Builder; doc, item: JSON.Value; i: INTEGER; text, twice: STRING; err: JSON.Error;
+BEGIN
+  JSON.BeginMap(b); FOR i := 0 TO Many - 1 DO JSON.PutInt(b, Name(way, i), i) END; JSON.EndMap(b);
+  ASSERT(JSON.FinishValue(b, doc, oops) = JSON.Ok); ASSERT(JSON.Count(doc) = Many);
+  FOR i := 0 TO Many - 1 BY 7 DO ASSERT(JSON.IntOr(doc, JSON.Quote(Name(way, i)), -1) = i) END;
+  ASSERT(JSON.Get(doc, "'the same start of every key 0'", item) = JSON.Missing);
+  ASSERT(JSON.Get(doc, "'the same start of every key 9'", item) = JSON.Missing);
+  i := 0; WHILE JSON.Next(doc, i, item) DO ASSERT(JSON.IntOr(item, "", -1) = i - 1) END; ASSERT(i = Many);
+  (* The last key is a second one. *)
+  text := JSON.Format(doc); ASSERT(Text.Substr(text, 0, LEN(text) - 1, twice));
+  ASSERT(JSON.Parse(twice + (",\"" + Name(way, 500) + "\":0}"), doc, err) = JSON.Duplicate);
+  ASSERT((err.key = JSON.Quote(Name(way, 500))) & (err.offset = LEN(text)))
+END Wide;
+
+PROCEDURE Long;
+VAR s, back, key: STRING; b: JSON.Builder; doc: JSON.Value; i: INTEGER;
+BEGIN
+  s := "ab\"\n\\é€\u{1f600}\u{0}"; FOR i := 1 TO 14 DO s := s + s END;       (* 150 thousand characters *)
+  key := s + "k";
+  JSON.BeginMap(b); JSON.PutText(b, key, s); JSON.PutText(b, s, "short"); JSON.PutNull(b, s + "l"); JSON.EndMap(b);
+  ASSERT(JSON.FinishValue(b, doc, oops) = JSON.Ok); ASSERT(JSON.GetText(doc, JSON.Quote(key), back) = JSON.Ok); ASSERT(back = s);
+  ASSERT(JSON.TextOr(doc, JSON.Quote(s), "") = "short"); ASSERT(JSON.Remove(doc, JSON.Quote(key)) = JSON.Ok); ASSERT(JSON.Count(doc) = 2)
+END Long;
+
+PROCEDURE Deep(levels: INTEGER);
+VAR text, path, tail: STRING; doc, at: JSON.Value; limits: JSON.Limits; err: JSON.Error; i: INTEGER; b: JSON.Builder;
+BEGIN
+  FOR i := 1 TO levels DO text := text + "{\"a\":["; path := path + ".a[0]"; tail := tail + "]}" END; text := text + ("7" + tail);
+  ASSERT(Text.Substr(path, 1, LEN(path) - 1, path)); JSON.Defaults(limits);
+  ASSERT(JSON.ParseWithin(text, limits, doc, err) = JSON.TooLarge); ASSERT(err.offset = 6 * 50);
+  limits.depth := 2 * levels - 1; ASSERT(JSON.ParseWithin(text, limits, doc, err) = JSON.TooLarge); ASSERT(err.offset = 6 * levels - 1);
+  limits.depth := 2 * levels; ASSERT(JSON.ParseWithin(text, limits, doc, err) = JSON.Ok);
+  ASSERT(JSON.IntOr(doc, path, 0) = 7); ASSERT(JSON.Get(doc, path, at) = JSON.Ok); ASSERT(JSON.Path(at) = path); ASSERT(JSON.Format(doc) = text);
+  ASSERT(JSON.SetInt(doc, path, 8) = JSON.Ok); ASSERT(JSON.IntOr(doc, path, 0) = 8);
+  (* The same document from nothing, and call by call. *)
+  ASSERT(JSON.Remove(doc, "") = JSON.Ok); ASSERT((JSON.SetInt(doc, path, 7) = JSON.Ok) & (JSON.Format(doc) = text));
+  FOR i := 1 TO levels DO JSON.BeginMap(b); JSON.AddKey(b, "a"); JSON.BeginArray(b) END; JSON.AddInt(b, 7);
+  FOR i := 1 TO levels DO JSON.EndArray(b); JSON.EndMap(b) END; ASSERT((JSON.Finish(b, tail, err) = JSON.Ok) & (tail = text));
+  (* Where a mistake is, that far in. *)
+  ASSERT(Text.Substr(path, 0, LEN(path) - 3, tail));
+  FOR i := 1 TO levels DO JSON.BeginMap(b); JSON.AddKey(b, "a"); JSON.BeginArray(b) END; JSON.EndMap(b);
+  ASSERT((JSON.Finish(b, text, err) = JSON.InvalidState) & (err.call = 3 * levels + 1) & (err.path = tail));
+  (* A hundred thousand brackets are refused, not followed. *)
+  text := "["; FOR i := 1 TO 17 DO text := text + text END; ASSERT(JSON.Parse(text, doc, err) = JSON.TooLarge); ASSERT(err.offset = 100)
+END Deep;
+
+(* Objects and arrays in a pattern that never repeats after 2 to the power of something. *)
+PROCEDURE Mixed;
+CONST Levels = 10000;
+VAR b: JSON.Builder; text, tail: STRING; i: INTEGER;
+BEGIN
+  FOR i := 0 TO Levels - 1 DO IF i MOD 3 = 0 THEN JSON.BeginMap(b); JSON.AddKey(b, "a"); text := text + "{\"a\":" ELSE JSON.BeginArray(b); text := text + "[" END END;
+  JSON.AddInt(b, 7); text := text + "7";
+  FOR i := Levels - 1 TO 0 BY -1 DO IF i MOD 3 = 0 THEN JSON.EndMap(b); text := text + "}" ELSE JSON.EndArray(b); text := text + "]" END END;
+  ASSERT(JSON.Finish(b, tail, oops) = JSON.Ok); ASSERT(tail = text)
+END Mixed;
+
+PROCEDURE Array;
+VAR b, c: JSON.Builder; doc, item: JSON.Value; i, sum: INTEGER;
+BEGIN
+  JSON.BeginArray(b); FOR i := 0 TO 299999 DO JSON.AddInt(b, i) END; JSON.EndArray(b); ASSERT(JSON.FinishValue(b, doc, oops) = JSON.Ok);
+  ASSERT((JSON.IntOr(doc, "[299999]", 0) = 299999) & (JSON.IntOr(doc, "[300000]", -1) = -1)); i := 0; sum := 0; JSON.BeginArray(c);
+  WHILE JSON.Next(doc, i, item) DO INC(sum, JSON.IntOr(item, "", 0)); IF i MOD 10 = 0 THEN JSON.AddValue(c, item) END END;
+  ASSERT(sum = 44999850000); JSON.EndArray(c); ASSERT(JSON.FinishValue(c, doc, oops) = JSON.Ok); ASSERT((JSON.Count(doc) = 30000) & (JSON.IntOr(doc, "[1]", 0) = 19))
+END Array;
+
+PROCEDURE main(): INTEGER;
+VAR way: INTEGER;
+BEGIN Long; Deep(500); Deep(10000); Mixed; Array; FOR way := 0 TO 3 DO Wide(way) END;
+  ASSERT(Console.PrintLine("all checks passed") = 0)
+RETURN 0
+END main;
+END Main.

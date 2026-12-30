@@ -1,0 +1,309 @@
+(* Module JSON: the events of a text, whole and cut into pieces of every size, what is refused and where, the limits, and the writer at
+   the end of its array. *)
+MODULE Main;
+IMPORT J := JSON, Bytes, Console := IO.Console, Text;
+
+CONST Largest = 9223372036854775807;
+
+VAR data: ARRAY 70000 OF BYTE; size: INTEGER;
+
+PROCEDURE Put(text: STRING);
+VAR all: BYTES;
+BEGIN all := Text.Encode(text); size := LEN(all); data := all
+END Put;
+
+PROCEDURE Told(got, want: STRING);
+BEGIN IF got # want THEN ASSERT(Console.ErrorLine(" got  " + got + "\n want " + want) = 0) END; ASSERT(got = want)
+END Told;
+
+(* An event in short: its place, its depth, its kind and what it holds. *)
+PROCEDURE Shown(ev: J.Event; scratch: ARRAY OF BYTE): STRING;
+VAR s, held: STRING; part: Bytes.Range; at: INTEGER;
+BEGIN
+  part.start := 0; part.count := ev.count; ASSERT(Text.DecodeField(scratch, part, held, at) = 0);
+  CASE ev.kind OF
+    J.Map: s := "{" | J.MapEnd: s := "}" | J.Array: s := "[" | J.ArrayEnd: s := "]" | J.Null: s := "null"
+  | J.Boolean: s := Text.FromBool(ev.boolean) | J.Key: s := "k" + held | J.String: s := "s" + held | J.Integer: s := "i" + held | J.Float: s := "f" + held
+  END;
+  IF ev.kind # J.Boolean THEN ASSERT(~ev.boolean) END;
+  s := Text.FromInt(ev.offset) + "." + Text.FromInt(ev.depth) + s; IF ev.complete THEN s := s + "!" END
+RETURN s + " "
+END Shown;
+
+(* All events of data, given in pieces, and then the last status with its place. *)
+PROCEDURE Trace(limits: J.Limits; piece: INTEGER; finish: BOOLEAN; VAR scratch: ARRAY OF BYTE): STRING;
+VAR r: J.Reader; ev, old: J.Event; live: Bytes.Range; from, status: INTEGER; s: STRING; final: BOOLEAN; part: ARRAY 64 OF BYTE; i: INTEGER;
+BEGIN
+  ASSERT(J.Reset(r, limits)); from := 0; ASSERT((J.ErrorAt(r) = -1) & (J.Offset(r) = 0) & (J.Depth(r) = 0));
+  REPEAT
+    live.start := 0; live.count := size - from; IF live.count > piece THEN live.count := piece END;
+    FOR i := 0 TO live.count - 1 DO part[i] := data[from + i] END; INC(from, live.count);
+    final := (from = size) & ~finish;
+    REPEAT
+      old := ev; status := J.Next(r, scratch, part, live, final, ev);
+      IF status = J.Ready THEN s := s + Shown(ev, scratch); ASSERT(J.Depth(r) = ev.depth + ORD((ev.kind = J.Map) OR (ev.kind = J.Array)))
+      ELSE ASSERT((old.kind = ev.kind) & (old.offset = ev.offset) & (old.count = ev.count)) END
+    UNTIL status # J.Ready;
+    IF status = J.NeedMore THEN ASSERT(~final & (live.count = 0) & (J.Offset(r) = from)) END
+  UNTIL (status # J.NeedMore) OR (from = size);
+  IF status = J.NeedMore THEN                    (* no more comes, and that is said without a byte *)
+    REPEAT live.start := 64; live.count := 0; status := J.Next(r, scratch, part, live, TRUE, ev); IF status = J.Ready THEN s := s + Shown(ev, scratch) END UNTIL status # J.Ready
+  END;
+  live.start := 0; live.count := 0;
+  IF status = J.End THEN s := s + "end"; ASSERT((J.ErrorAt(r) = -1) & (J.Offset(r) = size) & (J.Next(r, scratch, part, live, TRUE, ev) = J.End))
+  ELSE s := s + Text.FromInt(status) + " at " + Text.FromInt(J.ErrorAt(r)); ASSERT(J.Next(r, scratch, part, live, TRUE, ev) = J.InvalidState) END
+RETURN s
+END Trace;
+
+PROCEDURE Within(text: STRING; limits: J.Limits; want: STRING);
+VAR piece: INTEGER; scratch: ARRAY 40 OF BYTE;
+BEGIN Put(text); FOR piece := 1 TO 40 DO Told(Trace(limits, piece, FALSE, scratch), want); Told(Trace(limits, piece, TRUE, scratch), want) END
+END Within;
+
+PROCEDURE Case(text, want: STRING);
+VAR limits: J.Limits;
+BEGIN J.Defaults(limits); Within(text, limits, want)
+END Case;
+
+PROCEDURE Events;
+BEGIN
+  Case("{\"a\":\"\\uD83D\\uDE00\",\"b\":-1.2e+3}", "0.0{ 1.1ka 5.1s\u{1f600} 20.1kb 24.1f-1.2e+3 31.0}! end");
+  Case(" [ 0 , -0 ,1.0,1E2,true , false,null,\"\",[],{ }]\r\n\t", "1.0[ 3.1i0 7.1i-0 11.1f1.0 15.1f1E2 19.1true 26.1false 32.1null 37.1s 40.1[ 41.1] 43.1{ 45.1} 46.0]! end");
+  Case("12", "0.0i12! end"); Case("-0.50e-07 ", "0.0f-0.50e-07! end"); Case("true", "0.0true! end"); Case("false", "0.0false! end"); Case("null\n", "0.0null! end");
+  Case("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0000\\u001F/é€\u{10ffff}\"", "0.0s\"\\/\u{8}\u{c}\n\r\t\u{0}\u{1f}/é€\u{10ffff}! end");
+  Case("\"\\u00e9\\u20AC\\uffff\\udbff\\udfff\u{7f}\"", "0.0sé€\u{ffff}\u{10ffff}\u{7f}! end");
+  Case("{\"\":{\"a\":[[1]],\"a\":2}}", "0.0{ 1.1k 4.1{ 5.2ka 9.2[ 10.3[ 11.4i1 12.3] 13.2] 15.2ka 19.2i2 20.1} 21.0}! end");
+  Case("\u{feff}[1]", "3.0[ 4.1i1 5.0]! end")
+END Events;
+
+PROCEDURE Refusals;
+BEGIN
+  Case("", "30 at 0"); Case(" \n", "30 at 2"); Case("\u{feff}", "30 at 3"); Case("\u{feff} ", "30 at 4"); Case("[ ", "0.0[ 22 at 2"); Case("{\"a\": ", "0.0{ 1.1ka 22 at 6"); Case("[", "0.0[ 22 at 1"); Case("{\"a\"", "0.0{ 1.1ka 22 at 4"); Case("\"ab", "22 at 3"); Case("tru", "22 at 3");
+  Case("-", "22 at 1"); Case("1.", "22 at 2"); Case("1e", "22 at 2"); Case("1e+", "22 at 3"); Case("\"\\", "22 at 2"); Case("\"\\u00", "22 at 5"); Case("\"\\ud83d", "22 at 7"); Case("\"\\ud83d\\u", "22 at 9");
+  Case("{\"a\"=1}", "0.0{ 1.1ka 4 at 4"); Case("[1;2]", "0.0[ 4 at 2"); Case("[true;2]", "0.0[ 1.1true 4 at 5"); Case("{\"a\":\"b\";\"c\":1}", "0.0{ 1.1ka 5.1sb 4 at 8");
+  Case("[1,]", "0.0[ 1.1i1 4 at 3"); Case("[,1]", "0.0[ 4 at 1"); Case("[1 2]", "0.0[ 1.1i1 4 at 3"); Case("{,}", "0.0{ 4 at 1"); Case("{\"a\":1,}", "0.0{ 1.1ka 5.1i1 4 at 7");
+  Case("{\"a\",1}", "0.0{ 1.1ka 4 at 4"); Case("{\"a\":}", "0.0{ 1.1ka 4 at 5"); Case("{1:2}", "0.0{ 4 at 1"); Case("[}", "0.0[ 4 at 1"); Case("{]", "0.0{ 4 at 1"); Case("[1}", "0.0[ 1.1i1 4 at 2");
+  Case("]", "4 at 0"); Case(":", "4 at 0"); Case("1 2", "0.0i1! 29 at 2"); Case("[]]", "0.0[ 1.0]! 29 at 2"); Case("{}\u{feff}", "0.0{ 1.0}! 29 at 2"); Case("\u{feff}\u{feff}1", "4 at 3"); Case(" \u{feff}1", "4 at 1");
+  Case("01", "4 at 1"); Case("-a", "4 at 1"); Case("1.e1", "4 at 2"); Case("+1", "4 at 0"); Case(".1", "4 at 0"); Case("1e1.0", "4 at 3"); Case("1-1", "4 at 1"); Case("0x1", "4 at 1"); Case("NaN", "4 at 0");
+  Case("True", "4 at 0"); Case("nul1", "4 at 3"); Case("truex", "0.0true! 29 at 4"); Case("'a'", "4 at 0"); Case("/**/1", "4 at 0"); Case("\u{a0}1", "4 at 0"); Case("\u{b}1", "4 at 0");
+  Case("\"\n\"", "4 at 1"); Case("\"\u{1f}\"", "4 at 1"); Case("\"\u{0}\"", "4 at 1"); Case("\"\\a\"", "4 at 2"); Case("\"\\U0041\"", "4 at 2"); Case("\"\\u00g0\"", "4 at 5");
+  Case("\"\\ud83d\\Ude00\"", "4 at 8"); Case("\"\\ud83d\\n\"", "4 at 8"); Case("\"\\ud83du\"", "4 at 7");
+  Case("\"\\udc00\"", "4 at 6"); Case("\"\\ud800\"", "4 at 7"); Case("\"\\ud800\\n\"", "4 at 8"); Case("\"\\ud800\\ud800\"", "4 at 12"); Case("\"\\ud800\\u0041\"", "4 at 12"); Case("\"\\ud800x\"", "4 at 7")
+END Refusals;
+
+(* A string or a key of these bytes, which are not UTF-8 from the byte at on. *)
+PROCEDURE Broken;
+VAR limits: J.Limits; piece, i: INTEGER; scratch: ARRAY 16 OF BYTE;
+
+  PROCEDURE Bad(b1, b2, b3, b4, at: INTEGER);
+  BEGIN
+    data[0] := 34; data[1] := b1; data[2] := b2; data[3] := b3; data[4] := b4; data[5] := 34; size := 6;
+    FOR piece := 1 TO 6 DO Told(Trace(limits, piece, FALSE, scratch), "6 at " + Text.FromInt(at)) END
+  END Bad;
+
+BEGIN
+  J.Defaults(limits); FOR i := 80H TO 0C1H DO Bad(i, 80H, 80H, 80H, 1) END; FOR i := 0F5H TO 0FFH DO Bad(i, 80H, 80H, 80H, 1) END;
+  Bad(0C2H, 34, 97, 97, 2); Bad(0C2H, 0C2H, 97, 97, 2); Bad(0E0H, 9FH, 80H, 97, 2); Bad(0E1H, 80H, 34, 97, 3); Bad(0EDH, 0A0H, 80H, 97, 2); Bad(0EFH, 80H, 0C0H, 97, 3);
+  Bad(0F0H, 8FH, 80H, 80H, 2); Bad(0F4H, 90H, 80H, 80H, 2); Bad(0F1H, 80H, 80H, 34, 4);
+  (* Half a byte order mark. *)
+  data[0] := 0EFH; data[1] := 0BBH; data[2] := 49; size := 3; FOR piece := 1 TO 3 DO Told(Trace(limits, piece, FALSE, scratch), "4 at 0") END; size := 2; Told(Trace(limits, 1, TRUE, scratch), "4 at 0")
+END Broken;
+
+PROCEDURE Limits;
+VAR limits: J.Limits; r: J.Reader; ev: J.Event; live: Bytes.Range; scratch, small: ARRAY 4 OF BYTE; none: ARRAY 1 OF BYTE; stack: ARRAY 2 OF BYTE; piece: INTEGER;
+
+  PROCEDURE Set(depth, root: INTEGER);
+  BEGIN limits.depth := depth; limits.root := root
+  END Set;
+
+BEGIN
+  J.Defaults(limits); ASSERT((limits.depth = 100) & (limits.root = 16777216));
+  Set(1, 100); Within("[1]", limits, "0.0[ 1.1i1 2.0]! end"); Within("[[]]", limits, "0.0[ 25 at 1"); Within("[{}]", limits, "0.0[ 25 at 1");
+  Set(9, 5); Within("[[1]]", limits, "0.0[ 1.1[ 2.2i1 3.1] 4.0]! end"); Within("[[1] ]", limits, "0.0[ 1.1[ 2.2i1 3.1] 8 at 5"); Within("\"abcd\"", limits, "8 at 5"); Within("1 \n\n\n\n", limits, "0.0i1! 8 at 5");
+  (* The longest token is that of scratch. *)
+  Set(9, 99); Put("[\"abcd\",\"abcde\"]"); FOR piece := 1 TO 16 DO Told(Trace(limits, piece, FALSE, scratch), "0.0[ 1.1sabcd 8 at 13") END;
+  Put("[-1.5,-1.55]"); FOR piece := 1 TO 12 DO Told(Trace(limits, piece, FALSE, scratch), "0.0[ 1.1f-1.5 8 at 10") END;
+  Put("[\"ab\\u00e9\",\"abc\\u00e9\"]"); FOR piece := 1 TO 24 DO Told(Trace(limits, piece, FALSE, scratch), "0.0[ 1.1sabé 8 at 21") END;
+  Put("[\"\u{1f600}\",\"a\u{1f600}\"]"); FOR piece := 1 TO 16 DO Told(Trace(limits, piece, FALSE, scratch), "0.0[ 1.1s\u{1f600} 8 at 13") END;
+  Put("[\"a\\ud83d\\ude00\"]"); FOR piece := 1 TO 16 DO Told(Trace(limits, piece, FALSE, scratch), "0.0[ 8 at 14") END;
+  (* What Reset refuses. *)
+  Set(0, 9); ASSERT(~J.Reset(r, limits)); Set(9, 0); ASSERT(~J.Reset(r, limits)); Set(-1, 9); ASSERT(~J.Reset(r, limits)); Set(J.MaxDepth + 1, 9); ASSERT(~J.Reset(r, limits));
+  live.start := 0; live.count := 1; none[0] := 49; ASSERT(J.Next(r, scratch, none, live, TRUE, ev) = J.InvalidState);
+  Set(J.MaxDepth, Largest); ASSERT(J.Reset(r, limits)); Set(17, 9); ASSERT(~J.ResetWithStack(r, stack, limits)); Set(16, 9); ASSERT(J.ResetWithStack(r, stack, limits));
+  ASSERT(J.Next(r, scratch, none, live, TRUE, ev) = J.InvalidState); ASSERT(J.NextWithStack(r, small, scratch, none, live, TRUE, ev) = J.Ready);
+  ASSERT((ev.kind = J.Integer) & (live.start = 1) & (live.count = 0)); Set(17, 9); small[0] := 0; ASSERT(~J.ResetWithStack(r, none, limits));
+  Set(9, 9); ASSERT(J.ResetWithStack(r, stack, limits)); live.start := 0; live.count := 1; ASSERT(J.NextWithStack(r, none, scratch, none, live, TRUE, ev) = J.InvalidState);
+  ASSERT(J.Reset(r, limits)); ASSERT(J.NextWithStack(r, stack, scratch, none, live, TRUE, ev) = J.InvalidState);
+  (* A range outside the array changes nothing. *)
+  live.start := -1; live.count := 1; ASSERT(J.Next(r, scratch, none, live, FALSE, ev) = J.InvalidRange); live.start := 0; live.count := 2; ASSERT(J.Next(r, scratch, none, live, FALSE, ev) = J.InvalidRange);
+  live.start := 2; live.count := 0; ASSERT(J.Next(r, scratch, none, live, FALSE, ev) = J.InvalidRange); live.start := 1; live.count := Largest; ASSERT(J.Next(r, scratch, none, live, FALSE, ev) = J.InvalidRange);
+  live.start := 0; live.count := -1; ASSERT(J.Next(r, scratch, none, live, FALSE, ev) = J.InvalidRange);
+  live.start := 0; live.count := 1; ASSERT(J.Next(r, scratch, none, live, FALSE, ev) = J.NeedMore); live.start := 0; live.count := 1; ASSERT(J.Next(r, scratch, none, live, TRUE, ev) = J.Ready);
+  ASSERT((ev.count = 2) & (scratch[0] = 49) & (scratch[1] = 49) & (J.Next(r, scratch, none, live, TRUE, ev) = J.End)); live.start := 0; live.count := 1; ASSERT(J.Next(r, scratch, none, live, TRUE, ev) = J.InvalidState)
+END Limits;
+
+(* Nothing but the stack of the caller ends the depth. *)
+PROCEDURE Deep;
+CONST Levels = 20040;
+VAR r: J.Reader; w: J.Writer; ev: J.Event; limits: J.Limits; live: Bytes.Range; stack: ARRAY Levels DIV 8 OF BYTE; scratch: ARRAY 1 OF BYTE; i, seen, used: INTEGER;
+
+  PROCEDURE Kind(i: INTEGER): INTEGER;           (* of the i-th bracket: some objects between arrays *)
+  VAR kind: INTEGER;
+  BEGIN IF i < Levels THEN kind := J.Array ELSE kind := J.ArrayEnd; i := 2 * Levels - 1 - i END; IF i MOD 3 = 1 THEN DEC(kind, J.Array - J.Map) END
+  RETURN kind
+  END Kind;
+
+BEGIN
+  size := 0;
+  FOR i := 0 TO 2 * Levels - 1 DO
+    CASE Kind(i) OF J.Array: data[size] := ORD("[") | J.Map: data[size] := ORD("{"); data[size + 1] := 34; data[size + 2] := 34; data[size + 3] := ORD(":"); INC(size, 3)
+    | J.ArrayEnd: data[size] := ORD("]") | J.MapEnd: data[size] := ORD("}") END; INC(size)
+  END;
+  limits.depth := Levels; limits.root := size; ASSERT(J.ResetWithStack(r, stack, limits)); live.start := 0; live.count := size; seen := 0;
+  WHILE J.NextWithStack(r, stack, scratch, data, live, TRUE, ev) = J.Ready DO IF ev.kind # J.Key THEN ASSERT(ev.kind = Kind(seen)); INC(seen) END END;
+  ASSERT((seen = 2 * Levels) & (J.ErrorAt(r) = -1));
+  DEC(limits.depth); ASSERT(J.ResetWithStack(r, stack, limits)); live.start := 0; live.count := size; REPEAT i := J.NextWithStack(r, stack, scratch, data, live, TRUE, ev) UNTIL i # J.Ready; ASSERT(i = J.TooDeep);
+  (* The writer ends at MaxDepth. *)
+  used := 0; FOR i := 1 TO J.MaxDepth DO ASSERT(J.BeginArray(w, data, used) = J.Ok) END; ASSERT((J.BeginArray(w, data, used) = J.TooDeep) & (J.BeginMap(w, data, used) = J.TooDeep) & (used = J.MaxDepth));
+  FOR i := 1 TO J.MaxDepth DO ASSERT((J.Finish(w) = J.InvalidState) & (J.EndArray(w, data, used) = J.Ok)) END; ASSERT(J.Finish(w) = J.Ok);
+  J.Defaults(limits); limits.depth := J.MaxDepth; ASSERT(J.Reset(r, limits)); live.start := 0; live.count := used; seen := 0; WHILE J.Next(r, scratch, data, live, TRUE, ev) = J.Ready DO INC(seen) END; ASSERT(seen = used)
+END Deep;
+
+(* One value after the other in one stream: Reset after each that is complete. *)
+PROCEDURE Lines;
+VAR r: J.Reader; ev: J.Event; limits: J.Limits; live: Bytes.Range; scratch: ARRAY 8 OF BYTE; s: STRING; status, sum: INTEGER;
+BEGIN
+  sum := 0; Put("{\"a\":1}\n[2]\n \"x\"\n"); J.Defaults(limits); live.start := 0; live.count := size; ASSERT(J.Reset(r, limits)); status := J.Next(r, scratch, data, live, TRUE, ev);
+  WHILE status = J.Ready DO
+    s := s + Shown(ev, scratch); IF ev.kind = J.String THEN ASSERT((sum + ev.offset = 13) & (data[13] = 34)) END;             (* in the whole stream *)
+    IF ev.complete THEN INC(sum, J.Offset(r)); ASSERT(J.Reset(r, limits)) END; status := J.Next(r, scratch, data, live, TRUE, ev)
+  END;
+  Told(s, "0.0{ 1.1ka 5.1i1 6.0}! 1.0[ 2.1i2 3.0]! 2.0sx! "); ASSERT((status = J.Empty) & (J.Offset(r) = 1))   (* nothing but the last line end *)
+END Lines;
+
+PROCEDURE Worth;
+VAR ev: J.Event; scratch: ARRAY 40 OF BYTE; n: INTEGER; x: REAL;
+
+  PROCEDURE Of(text: STRING; kind: INTEGER);
+  BEGIN Put(text); FOR n := 0 TO size - 1 DO scratch[n] := data[n] END; ev.kind := kind; ev.count := size; n := 7; x := 7.0
+  END Of;
+
+BEGIN
+  Of("-12", J.Integer); ASSERT((J.AsInt(ev, scratch, n) = J.Ok) & (n = -12) & (J.AsReal(ev, scratch, x) = J.Ok) & (x = -12.0));
+  Of("2.5e1", J.Float); ASSERT((J.AsInt(ev, scratch, n) = J.Ok) & (n = 25) & (J.AsReal(ev, scratch, x) = J.Ok) & (x = 25.0));
+  Of("2.55e1", J.Float); ASSERT((J.AsInt(ev, scratch, n) = J.WrongType) & (n = 7) & (J.AsReal(ev, scratch, x) = J.Ok) & (x = 25.5));
+  Of("1e999", J.Float); ASSERT((J.AsInt(ev, scratch, n) = J.Overflow) & (n = 7) & (J.AsReal(ev, scratch, x) = J.Overflow) & (x = 7.0));
+  Of("1e-999", J.Float); ASSERT((J.AsInt(ev, scratch, n) = J.WrongType) & (n = 7) & (J.AsReal(ev, scratch, x) = J.Overflow) & (x = 7.0));
+  Of("0E5", J.Float); ASSERT((J.AsInt(ev, scratch, n) = J.Ok) & (n = 0) & (J.AsReal(ev, scratch, x) = J.Ok) & (x = 0.0)); Of("-0.00E-7", J.Float); ASSERT((J.AsReal(ev, scratch, x) = J.Ok) & (x = 0.0));
+  Of("12", J.String); ASSERT((J.AsInt(ev, scratch, n) = J.WrongType) & (n = 7) & (J.AsReal(ev, scratch, x) = J.WrongType) & (x = 7.0))
+END Worth;
+
+(* ---- The writer ---- *)
+
+PROCEDURE Has(dst: ARRAY OF BYTE; used: INTEGER; want: STRING);
+VAR got: STRING; part: Bytes.Range; at: INTEGER;
+BEGIN part.start := 0; part.count := used; ASSERT(Text.DecodeField(dst, part, got, at) = 0); Told(got, want)
+END Has;
+
+(* One call, first with every room that is too small: then nothing may change. *)
+PROCEDURE Writing;
+CONST Want = "{\"a\\\"\":[\"\\\\\\b\\t\\n\\f\\r\\u0000\\u001f/é\u{1f600}\",-9223372036854775808,0.1,1e300,-0.0,1.0,1.10,true,false,null,{},[]],\"\":\"\"}";
+VAR w, before: J.Writer; dst: ARRAY 200 OF BYTE; src, out: ARRAY 64 OF BYTE; part: Bytes.Range; used, step, status, room, old, at: INTEGER;
+
+  PROCEDURE Source(text: STRING);
+  VAR all: BYTES; i: INTEGER;
+  BEGIN all := Text.Encode(text); part.start := 3; part.count := LEN(all); FOR i := 0 TO LEN(src) - 1 DO src[i] := 0FFH END; FOR i := 0 TO LEN(all) - 1 DO src[3 + i] := all[i] END
+  END Source;
+
+  PROCEDURE Call(VAR to: ARRAY OF BYTE; VAR at: INTEGER): INTEGER;
+  VAR status: INTEGER;
+  BEGIN
+    CASE step OF
+      0: status := J.BeginMap(w, to, at) | 1: Source("a\""); status := J.WriteKey(w, to, at, src, part) | 2: status := J.BeginArray(w, to, at)
+    | 3: Source("\\\u{8}\t\n\u{c}\r\u{0}\u{1f}/é\u{1f600}"); status := J.WriteText(w, to, at, src, part) | 4: status := J.WriteInt(w, to, at, -Largest - 1)
+    | 5: status := J.WriteReal(w, to, at, 0.1) | 6: status := J.WriteReal(w, to, at, 1.0E+300) | 7: status := J.WriteReal(w, to, at, -0.0) | 8: status := J.WriteReal(w, to, at, 1.0)
+    | 9: Source("1.10"); status := J.WriteNumber(w, to, at, src, part) | 10: status := J.WriteBool(w, to, at, TRUE) | 11: status := J.WriteBool(w, to, at, FALSE) | 12: status := J.WriteNull(w, to, at)
+    | 13: status := J.BeginMap(w, to, at) | 14: status := J.EndMap(w, to, at) | 15: status := J.BeginArray(w, to, at) | 16: status := J.EndArray(w, to, at) | 17: status := J.EndArray(w, to, at)
+    | 18: Source(""); status := J.WriteKey(w, to, at, src, part) | 19: status := J.WriteText(w, to, at, src, part) | 20: status := J.EndMap(w, to, at)
+    END
+  RETURN status
+  END Call;
+
+  PROCEDURE Tight(room: INTEGER);
+  VAR small: ARRAY 50 OF BYTE; at, i: INTEGER;
+  BEGIN
+    FOR i := 0 TO 49 DO small[i] := 99 END; at := 50 - room; before := w; status := Call(small, at);
+    IF status = J.NoSpace THEN ASSERT(at = 50 - room); FOR i := 0 TO 49 DO ASSERT(small[i] = 99) END ELSE ASSERT(status = J.Ok); FOR i := 0 TO 49 - room DO ASSERT(small[i] = 99) END; w := before END
+  END Tight;
+
+BEGIN
+  used := 0;
+  FOR step := 0 TO 20 DO
+    room := 0; REPEAT Tight(room); INC(room) UNTIL status = J.Ok; old := used; ASSERT(J.Finish(w) = J.InvalidState);
+    ASSERT(Call(dst, used) = J.Ok); ASSERT(used - old = room - 1)                       (* it needed no byte more than it wrote *)
+  END;
+  ASSERT(J.Finish(w) = J.Ok); Has(dst, used, Want);
+  ASSERT((J.WriteNull(w, dst, used) = J.InvalidState) & (J.BeginMap(w, dst, used) = J.InvalidState) & (J.EndMap(w, dst, used) = J.InvalidState) & (J.WriteKey(w, dst, used, src, part) = J.InvalidState));
+  (* Reset in the middle of a value, with a key and two arrays open. *)
+  J.ResetWriter(w); at := 0; Source("a"); ASSERT((J.BeginArray(w, out, at) = J.Ok) & (J.BeginMap(w, out, at) = J.Ok) & (J.WriteKey(w, out, at, src, part) = J.Ok) & (J.Finish(w) = J.InvalidState)); J.ResetWriter(w);
+  at := 0; ASSERT((J.WriteInt(w, out, at, 5) = J.Ok) & (J.Finish(w) = J.Ok)); Has(out, at, "5"); ASSERT(J.WriteInt(w, out, at, 5) = J.InvalidState); J.ResetWriter(w); ASSERT(J.EndArray(w, out, at) = J.InvalidState);
+  at := 0; FOR room := 1 TO J.MaxDepth DO ASSERT(J.BeginArray(w, data, at) = J.Ok) END; J.ResetWriter(w); ASSERT(J.BeginArray(w, data, at) = J.Ok);
+  Has(dst, used, Want); J.ResetWriter(w); used := 0; ASSERT((J.WriteNull(w, dst, used) = J.Ok) & (used = 4) & (J.Finish(w) = J.Ok))
+END Writing;
+
+PROCEDURE Misuse;
+VAR w: J.Writer; dst, src: ARRAY 32 OF BYTE; part, bad: Bytes.Range; used, i: INTEGER; zero: REAL;
+
+  PROCEDURE Number(text: STRING; want: INTEGER);
+  VAR n: J.Writer; at: INTEGER;
+  BEGIN Put(text); FOR i := 0 TO size - 1 DO src[i] := data[i] END; bad.start := 0; bad.count := size; at := 0; ASSERT(J.WriteNumber(n, dst, at, src, bad) = want); IF want = J.Ok THEN Has(dst, at, text) ELSE ASSERT(at = 0) END
+  END Number;
+
+BEGIN
+  src[0] := 97; part.start := 0; part.count := 1; used := 0;
+  ASSERT((J.WriteKey(w, dst, used, src, part) = J.InvalidState) & (J.EndArray(w, dst, used) = J.InvalidState) & (J.EndMap(w, dst, used) = J.InvalidState) & (used = 0));
+  ASSERT(J.BeginMap(w, dst, used) = J.Ok); ASSERT((J.WriteInt(w, dst, used, 1) = J.InvalidState) & (J.WriteText(w, dst, used, src, part) = J.InvalidState) & (J.BeginArray(w, dst, used) = J.InvalidState) & (J.EndArray(w, dst, used) = J.InvalidState) & (used = 1));
+  ASSERT(J.WriteKey(w, dst, used, src, part) = J.Ok); ASSERT((J.WriteKey(w, dst, used, src, part) = J.InvalidState) & (J.EndMap(w, dst, used) = J.InvalidState)); ASSERT(J.WriteInt(w, dst, used, 1) = J.Ok);
+  ASSERT((J.WriteInt(w, dst, used, 1) = J.InvalidState) & (J.WriteNull(w, dst, used) = J.InvalidState)); ASSERT(J.WriteKey(w, dst, used, src, part) = J.Ok); ASSERT(J.BeginArray(w, dst, used) = J.Ok);
+  ASSERT((J.WriteKey(w, dst, used, src, part) = J.InvalidState) & (J.EndMap(w, dst, used) = J.InvalidState)); ASSERT(J.WriteBool(w, dst, used, TRUE) = J.Ok); ASSERT(J.WriteKey(w, dst, used, src, part) = J.InvalidState);
+  Has(dst, used, "{\"a\":1,\"a\":[true");
+  (* Ranges, UTF-8 and floats that are none. *)
+  FOR i := 0 TO 4 DO
+    CASE i OF 0: bad.start := -1; bad.count := 1 | 1: bad.start := 32; bad.count := 1 | 2: bad.start := 1; bad.count := Largest | 3: bad.start := 0; bad.count := -1 | 4: bad.start := 33; bad.count := 0 END;
+    ASSERT((J.WriteText(w, dst, used, src, bad) = J.InvalidRange) & (J.WriteNumber(w, dst, used, src, bad) = J.InvalidRange) & (J.WriteKey(w, dst, used, src, bad) = J.InvalidRange))
+  END;
+  i := -1; ASSERT((J.WriteNull(w, dst, i) = J.InvalidRange) & (J.EndArray(w, dst, i) = J.InvalidRange) & (i = -1)); i := 33; ASSERT((J.BeginMap(w, dst, i) = J.InvalidRange) & (J.WriteText(w, dst, i, src, part) = J.InvalidRange) & (i = 33));
+  src[0] := 0C0H; ASSERT(J.WriteText(w, dst, used, src, part) = J.InvalidUTF8); src[0] := 0EDH; src[1] := 0A0H; src[2] := 80H; part.count := 3; ASSERT(J.WriteText(w, dst, used, src, part) = J.InvalidUTF8);
+  zero := 0.0; ASSERT((J.WriteReal(w, dst, used, 1.0E+300 * 1.0E+300) = J.InvalidValue) & (J.WriteReal(w, dst, used, zero / zero) = J.InvalidValue)); Has(dst, used, "{\"a\":1,\"a\":[true");
+  Number("0", J.Ok); Number("-0", J.Ok); Number("-10.050E+07", J.Ok); Number("123456789012345678901234567890", J.Ok); Number("0e0", J.Ok);
+  Number("", J.Syntax); Number("-", J.Syntax); Number("01", J.Syntax); Number("1.", J.Syntax); Number(".1", J.Syntax); Number("1e", J.Syntax); Number("1e-", J.Syntax); Number("+1", J.Syntax); Number("1 ", J.Syntax);
+  Number("NaN", J.Syntax); Number("1,2", J.Syntax); Number("1e1e1", J.Syntax); Number("--1", J.Syntax); Number("a1", J.Syntax)
+END Misuse;
+
+(* A key or a string and a text of the program. *)
+PROCEDURE Texts;
+VAR r: J.Reader; ev: J.Event; limits: J.Limits; live: Bytes.Range; scratch: ARRAY 16 OF BYTE; piece, i, from, status, seen: INTEGER; part: ARRAY 64 OF BYTE; none: ARRAY 1 OF BYTE;
+BEGIN
+  none[0] := 0;
+  Put("{\"port\":\"p\\u006frt\",\"Port\":\"por\",\"ports\":\"\",\"é\\u20ac\\ud83d\\ude00\":[\"é€\",\"port\\u0000\",12,true,\"é€\u{1f601}\"]}"); J.Defaults(limits);
+  FOR piece := 1 TO 40 DO                                          (* cut anywhere, a key and a string are whole *)
+    ASSERT(J.Reset(r, limits)); from := 0; seen := 0;
+    REPEAT
+      live.start := 0; live.count := size - from; IF live.count > piece THEN live.count := piece END; FOR i := 0 TO live.count - 1 DO part[i] := data[from + i] END; INC(from, live.count);
+      REPEAT
+        status := J.Next(r, scratch, part, live, from = size, ev);
+        IF status = J.Ready THEN
+          ASSERT(J.IsText(ev, scratch, "port"::bytes) = (seen = 1) OR (seen = 2)); ASSERT(J.IsText(ev, scratch, "port\0"::bytes) = (seen = 10)); ASSERT(~J.IsText(ev, scratch, none) & ~J.IsText(ev, scratch, "12"::bytes));
+          ASSERT(J.IsText(ev, scratch, ""::bytes) = (seen = 6)); ASSERT(J.IsText(ev, scratch, "é€\u{1f600}"::bytes) = (seen = 7)); ASSERT(~J.IsText(ev, scratch, "true"::bytes)); INC(seen)
+        END
+      UNTIL status # J.Ready
+    UNTIL status # J.NeedMore;
+    ASSERT((status = J.End) & (seen = 16))
+  END
+END Texts;
+
+PROCEDURE main(): INTEGER;
+BEGIN Events; Refusals; Broken; Limits; Deep; Lines; Worth; Texts; Writing; Misuse; ASSERT(Console.PrintLine("all checks passed") = 0)
+RETURN 0
+END main;
+END Main.

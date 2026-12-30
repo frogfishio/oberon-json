@@ -1,0 +1,78 @@
+MODULE JSON;
+(* What a number is worth. Nothing here rounds without a word: an INTEGER is exact or refused, and a REAL is the nearest one. *)
+IMPORT Parsing := Text.Parse, Real := Text.Real;
+
+(* The exponent at the character e, or at the end. It stops growing long before it is no INTEGER, and long after any number that has
+   digits in memory is out of range with it. *)
+PROCEDURE ExponentAt(text: ARRAY OF BYTE; at, count: INTEGER): INTEGER;
+CONST Enough = 100000000000000000;   (* LIMITS.md#largest-exponent *)
+VAR n: INTEGER; negative: BOOLEAN;
+BEGIN
+  n := 0; negative := FALSE; INC(at); IF at < count THEN negative := text[at] = ORD("-") END;
+  WHILE at < count DO
+    IF IsDigit(text[at]) & (n < Enough) THEN n := 10 * n + text[at] - ORD("0") END; INC(at)
+  END;
+  IF negative THEN n := -n END
+RETURN n
+END ExponentAt;
+
+(** The integer that a number of any form is worth: 100, 100.0 and 1e2 are all 100, and -0 is 0. `scratch` is the array from `Next`,
+    unchanged since.
+    WrongType if the event is no number, or one that is not whole, such as 1.5. Overflow if it does not fit in an INTEGER. It is never
+    rounded. `value` changes only on Ok. *)
+PROCEDURE AsInt*(ev: Event; scratch: ARRAY OF BYTE; VAR value: INTEGER): INTEGER;
+CONST Least = LSL(1, 63);   (* the least INTEGER. LIMITS.md#fixed-by-the-standard *)
+VAR status, i, end, places, zeros, sum, digit: INTEGER; negative, behind: BOOLEAN;
+BEGIN
+  status := Ok; sum := 0;
+  IF (ev.kind # Integer) & (ev.kind # Float) THEN status := WrongType
+  ELSE
+    (* places: digits behind the point up to the last one that is not 0. zeros: those before the point that follow it. *)
+    end := 0; places := 0; zeros := 0; behind := FALSE; negative := scratch[0] = ORD("-"); i := 0; digit := 0;
+    WHILE (i < ev.count) & (scratch[i] # ORD("e")) & (scratch[i] # ORD("E")) DO
+      IF scratch[i] = ORD(".") THEN behind := TRUE
+      ELSIF IsDigit(scratch[i]) THEN
+        IF behind THEN INC(digit) END;                              (* so many behind the point *)
+        IF scratch[i] # ORD("0") THEN end := i + 1; places := digit; zeros := 0 ELSIF ~behind THEN INC(zeros) END
+      END;
+      INC(i)
+    END;
+    IF end > 0 THEN                                                 (* otherwise it is 0 *)
+      zeros := zeros - places + ExponentAt(scratch, i, ev.count);
+      IF zeros < 0 THEN status := WrongType
+      ELSE
+        i := 0;                                                     (* the sum is never above 0, for the least INTEGER *)
+        WHILE (status = Ok) & ((i < end) OR (zeros > 0)) DO
+          IF i >= end THEN digit := 0; DEC(zeros) ELSIF IsDigit(scratch[i]) THEN digit := scratch[i] - ORD("0") ELSE digit := -1 END;
+          IF digit >= 0 THEN IF sum < (Least + digit) DIV 10 + ORD((Least + digit) MOD 10 # 0) THEN status := Overflow ELSE sum := 10 * sum - digit END END;
+          INC(i)
+        END;
+        IF ~negative THEN IF sum = Least THEN status := Overflow ELSE sum := -sum END END
+      END
+    END
+  END;
+  IF status = Ok THEN value := sum END
+RETURN status
+END AsInt;
+
+(** The REAL that is nearest to a number of any form, as in every reader that has only floats: a REAL has about 16 digits, so
+    9007199254740993 becomes 9007199254740992.0. `AsInt` is exact. `scratch` is the array from `Next`, unchanged since.
+    WrongType if the event is no number. Overflow if it is beyond the largest REAL, such as 1e400, or if it is not 0 but would become 0,
+    such as 1e-400. `value` changes only on Ok. *)
+PROCEDURE AsReal*(ev: Event; scratch: ARRAY OF BYTE; VAR value: REAL): INTEGER;
+VAR status, i, at: INTEGER; scan: Real.Scanner; x: REAL; behind, zero: BOOLEAN;
+BEGIN
+  status := Ok;
+  IF (ev.kind # Integer) & (ev.kind # Float) THEN status := WrongType
+  ELSE
+    Real.Start(scan, 0); behind := FALSE; zero := TRUE;
+    FOR i := 0 TO ev.count - 1 DO
+      IF ~Real.Feed(scan, scratch[i]) THEN status := WrongType END; IF (scratch[i] = ORD("e")) OR (scratch[i] = ORD("E")) THEN behind := TRUE END;
+      IF ~behind & (scratch[i] >= ORD("1")) & (scratch[i] <= ORD("9")) THEN zero := FALSE END
+    END;
+    IF status # Ok THEN                                             (* scratch has something else by now *)
+    ELSIF (Real.Finish(scan, x, at) # Parsing.Ok) OR (x = 0.0) & ~zero THEN status := Overflow ELSE value := x END
+  END
+RETURN status
+END AsReal;
+END JSON.

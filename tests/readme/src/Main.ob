@@ -1,0 +1,49 @@
+(* The whole programs in README.md are the examples, letter by letter. Run it in the folder of the README. *)
+MODULE Main;
+IMPORT Files := IO.Files, Console := IO.Console, IO, Text;
+
+VAR readme: STRING; at: INTEGER;
+
+PROCEDURE Load(name: STRING): STRING;
+VAR s: STRING; data: BYTES; report: Files.Report; wrong: INTEGER;
+BEGIN
+  IF Files.ReadAll(name, 1000000, data, report) # IO.Ok THEN ASSERT(Console.ErrorLine("cannot read " + name) = 0) END;
+  ASSERT(Text.Decode(data, s, wrong) = 0)
+RETURN s
+END Load;
+
+(* Is part in the README at this place? *)
+PROCEDURE Here(from: INTEGER; part: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE (i < LEN(part)) & (from + i < LEN(readme)) & (readme[from + i] = part[i]) DO INC(i) END
+RETURN i = LEN(part)
+END Here;
+
+(* The next whole program is this file. *)
+PROCEDURE Next(name: STRING);
+CONST Fence = "```oberon\n";
+VAR source: STRING;
+BEGIN
+  source := Load(name); WHILE (at < LEN(readme)) & ~Here(at, Fence + "MODULE Main;") DO INC(at) END;
+  IF ~Here(at + LEN(Fence), source + "```\n") THEN ASSERT(Console.ErrorLine("README.md has another program than " + name) = 0) END;
+  ASSERT(Here(at + LEN(Fence), source + "```\n")); INC(at)
+END Next;
+
+(* What stands in this file from the text from to the text to is in the README too. *)
+PROCEDURE Snippet(name, from, to: STRING);
+VAR source: STRING; a, b, i: INTEGER;
+BEGIN
+  source := Load(name); a := Text.Find(source, from); b := Text.Find(source, to); ASSERT((a > 0) & (b > a)); ASSERT(Text.Substr(source, a, b + LEN(to) - a, source));
+  i := Text.Find(readme, from); ASSERT(i > 0); IF ~Here(i, source + "```\n") THEN ASSERT(Console.ErrorLine("README.md has another part than " + name) = 0) END; ASSERT(Here(i, source + "```\n"))
+END Snippet;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  readme := Load("README.md"); at := 0;
+  Next("examples/src/Main.ob"); Next("examples/service/src/Main.ob"); Next("examples/logins/src/Main.ob"); Next("examples/sequence/src/Main.ob"); Next("examples/events/src/Main.ob");
+  Snippet("tests/sequence/src/Main.ob", "(* held: all bytes so far", "END ReadOn;\n");
+  WHILE at < LEN(readme) DO ASSERT(~Here(at, "```oberon\nMODULE Main;")); INC(at) END;
+  ASSERT(Console.PrintLine("all checks passed") = 0)
+RETURN 0
+END main;
+END Main.

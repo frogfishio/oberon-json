@@ -1,0 +1,17 @@
+MODULE Main;
+(* Count the runs of this program in a file. *)
+IMPORT JSON := JSON.Document, Console := IO.Console, Text;
+
+PROCEDURE main(): INTEGER;
+VAR doc: JSON.Value; err: JSON.Error; status, logins, ignored: INTEGER; line: STRING;
+BEGIN
+  logins := 0; status := JSON.LoadFile("user.json", doc, err); line := JSON.Explain(err);
+  IF status = JSON.FileMissing THEN status := JSON.Ok              (* the first run: begin with an empty document *)
+  ELSIF status = JSON.Ok THEN status := JSON.GetInt(doc, "logins", logins); line := "logins: " + JSON.Describe(status) END;
+  IF status = JSON.Ok THEN status := JSON.SetInt(doc, "logins", logins + 1); line := "logins: " + JSON.Describe(status) END;
+  IF status = JSON.Ok THEN status := JSON.SaveFile("user.json", doc, err); line := JSON.Explain(err) END;
+  IF status = JSON.Ok THEN line := "logins: " + Text.FromInt(logins + 1) END;
+  ignored := Console.PrintLine(line)
+RETURN status
+END main;
+END Main.

@@ -1,0 +1,505 @@
+(* What the stored answers in tests/oracle do not show: messages, limits, paths,
+   defaults, equal keys, the builder, and what stays unchanged. *)
+MODULE Main;
+IMPORT JSON := JSON.Document, Console := IO.Console, Files := IO.Files, IO, SYSTEM, Text;
+
+CONST Largest = 9223372036854775807;
+
+VAR oops: JSON.Error;
+
+PROCEDURE Says(text: STRING; status: INTEGER; sentence: STRING);
+VAR doc: JSON.Value; err: JSON.Error; got: INTEGER;
+BEGIN
+  got := JSON.Parse(text, doc, err);
+  IF (got # status) OR (JSON.Explain(err) # sentence) THEN
+    ASSERT(Console.ErrorLine(text + "\n--- " + JSON.Explain(err)) = 0)
+  END;
+  ASSERT((got = status) & (err.code = status));
+  ASSERT(JSON.Explain(err) = sentence);
+  ASSERT(JSON.Kind(doc) = JSON.None)
+END Says;
+
+PROCEDURE Good(text: STRING; VAR doc: JSON.Value);
+VAR err: JSON.Error;
+BEGIN
+  IF JSON.Parse(text, doc, err) # JSON.Ok THEN ASSERT(Console.ErrorLine(text + "\n--- " + JSON.Explain(err)) = 0) END;
+  ASSERT((err.code = JSON.Ok) & (err.line = 0) & (err.offset = -1) & (JSON.Explain(err) = "no error"))
+END Good;
+
+PROCEDURE Messages;
+VAR value, pair: STRING;
+BEGIN
+  value := "expected a value: a string in double quotes, a number, true, false, null, [ or {";
+  Says("", JSON.Syntax, "line 1, column 1: expected a value, but there is nothing here");
+  Says(" \n ", JSON.Syntax, "line 2, column 2: expected a value, but there is nothing here");
+  Says("\u{feff}", JSON.Syntax, "line 1, column 1: expected a value, but there is nothing here");
+  Says("\u{feff}[,", JSON.Syntax, "line 1, column 2: " + value); Says("\u{feff}\u{feff}1", JSON.Syntax, "line 1, column 1: a byte order mark belongs only at the very start");
+  Says(" \u{feff}1", JSON.Syntax, "line 1, column 2: a byte order mark belongs only at the very start"); Says("[\u{feff}1]", JSON.Syntax, "line 1, column 2: a byte order mark belongs only at the very start");
+  Says("[,1]", JSON.Syntax, "line 1, column 2: " + value);
+  Says("{\"a\":}", JSON.Syntax, "line 1, column 6: " + value);
+  Says("[1,,2]", JSON.Syntax, "line 1, column 4: " + value);
+  Says("{a: 1}", JSON.Syntax, "line 1, column 2: expected a key in double quotes");
+  Says("{\"a\":1 , 2}", JSON.Syntax, "line 1, column 10: expected a key in double quotes");
+  Says("{\"a\" 1}", JSON.Syntax, "line 1, column 6: expected : after the key");
+  Says("[1\n 2]", JSON.Syntax, "line 2, column 2: expected a comma or ] after the value");
+  Says("{\"é\": \"é\" \"b\": 2}", JSON.Syntax, "line 1, column 11: expected a comma or } after the value");
+  Says("{} {}", JSON.Syntax, "line 1, column 4: expected nothing more after the value");
+  Says("1 \u{feff}", JSON.Syntax, "line 1, column 3: a byte order mark belongs only at the very start"); Says("1 \u{ff01}", JSON.Syntax, "line 1, column 3: expected nothing more after the value");
+  Says("[1, 2, ]", JSON.Syntax, "line 1, column 8: expected another value after the comma");
+  Says("{\"a\": 1,\n}", JSON.Syntax, "line 2, column 1: expected another key after the comma");
+  Says("['a']", JSON.Syntax, "line 1, column 2: expected double quotes, not single ones");
+  Says("{'a': 1}", JSON.Syntax, "line 1, column 2: expected double quotes, not single ones");
+  Says("[1, // one\n 2]", JSON.Syntax, "line 1, column 5: comments are not allowed in JSON");
+  Says("[1 /* one */]", JSON.Syntax, "line 1, column 4: comments are not allowed in JSON");
+  Says("# note\n{}", JSON.Syntax, "line 1, column 1: comments are not allowed in JSON");
+  Says("[NaN]", JSON.Syntax, "line 1, column 2: NaN and infinity are not allowed in JSON");
+  Says("[nan]", JSON.Syntax, "line 1, column 3: NaN and infinity are not allowed in JSON");
+  Says("-Infinity", JSON.Syntax, "line 1, column 2: NaN and infinity are not allowed in JSON");
+  Says("[Inch]", JSON.Syntax, "line 1, column 2: expected true, false or null, or double quotes around a string"); Says("[Infinity]", JSON.Syntax, "line 1, column 2: NaN and infinity are not allowed in JSON");
+  Says("[name]", JSON.Syntax, "line 1, column 3: expected true, false or null, or double quotes around a string"); Says("Nah", JSON.Syntax, "line 1, column 1: expected true, false or null, or double quotes around a string");
+  Says("-Inch", JSON.Syntax, "line 1, column 2: expected a digit here"); Says("-Inf", JSON.Syntax, "line 1, column 2: NaN and infinity are not allowed in JSON"); Says("Na", JSON.Syntax, "line 1, column 1: expected true, false or null, or double quotes around a string");
+  Says("{\"a\"=1}", JSON.Syntax, "line 1, column 5: expected : after the key"); Says("[1 ;2]", JSON.Syntax, "line 1, column 4: expected a comma or ] after the value");
+  Says("yes", JSON.Syntax, "line 1, column 1: expected true, false or null, or double quotes around a string");
+  Says("True", JSON.Syntax, "line 1, column 1: expected true, false or null, or double quotes around a string");
+  Says("[truthy]", JSON.Syntax, "line 1, column 5: expected true, false or null, or double quotes around a string");
+  Says("007", JSON.Syntax, "line 1, column 2: expected a number without a leading zero");
+  Says("-01", JSON.Syntax, "line 1, column 3: expected a number without a leading zero");
+  Says("[1.]", JSON.Syntax, "line 1, column 4: expected a digit here");
+  Says("[.5]", JSON.Syntax, "line 1, column 2: expected a digit here");
+  Says("[1e+]", JSON.Syntax, "line 1, column 5: expected a digit here");
+  Says("0x10", JSON.Syntax, "line 1, column 2: expected a decimal number such as 12, -0.5 or 1e6");
+  Says("1_000", JSON.Syntax, "line 1, column 2: expected a decimal number such as 12, -0.5 or 1e6");
+  Says("+1", JSON.Syntax, "line 1, column 1: expected a number without a + in front");
+  Says("\"a\nb\"", JSON.Syntax,
+       "line 1, column 3: expected an escape such as \\n: line ends, tabs and control characters cannot stand in a string");
+  Says("\"\\x41\"", JSON.Syntax, "line 1, column 3: expected one of \\\" \\\\ \\/ \\b \\f \\n \\r \\t \\uXXXX");
+  Says("\"\\u00g0\"", JSON.Syntax, "line 1, column 6: expected four hexadecimal digits after \\u");
+  pair := "expected both halves of a surrogate pair, such as \\ud83d\\ude00";
+  Says("\"\\ud83d\"", JSON.Syntax, "line 1, column 8: " + pair);
+  Says("\"\\ud83d\\n\"", JSON.Syntax, "line 1, column 9: " + pair);
+  Says("\"\\ud83d\\u0041\"", JSON.Syntax, "line 1, column 13: " + pair);
+  Says("\"\\ude00\"", JSON.Syntax, "line 1, column 7: " + pair);
+  Says("[1,\n \"ab", JSON.Syntax, "line 2, column 2: expected closing quotes for the string that starts here");
+  Says("{\"a\":\n[1,[2]", JSON.Syntax, "line 2, column 1: expected a closing ] for the array that starts here");
+  Says("[ {\"a\":[1]", JSON.Syntax, "line 1, column 3: expected a closing } for the object that starts here");
+  Says("[tru", JSON.Syntax, "line 1, column 2: expected the rest of the value that starts here");
+  Says("-", JSON.Syntax, "line 1, column 1: expected the rest of the value that starts here")
+END Messages;
+
+PROCEDURE Twins;
+VAR doc: JSON.Value; err: JSON.Error; limits: JSON.Limits; data: BYTES; n: INTEGER;
+BEGIN
+  Says("{\"port\": 1,\n \"port\": 2}", JSON.Duplicate, "line 2, column 2: the key port is already defined on line 1");
+  Says("[0, {\"a.b\": {\"x\": 1,\n\"y\": [],\n\"\\u0078\": 2}}]", JSON.Duplicate,
+       "line 3, column 1: the key [1].\"a.b\".x is already defined on line 1");
+  Says("{\"a\": 1, \"a\": 2,", JSON.Duplicate, "line 1, column 10: the key a is already defined on line 1");
+  Says("{\"a\": 1, \"a\": {\"b\": 1, \"b\": 1}}", JSON.Duplicate, "line 1, column 10: the key a is already defined on line 1");
+  Says("{\"\\u000a\\u202e\": 1, \"\\n\\u202e\": 1}", JSON.Duplicate,
+       "line 1, column 21: the key \"\\u000a\\u202e\" is already defined on line 1");
+  Good("{\"a\": {\"a\": 1}, \"b\": {\"a\": 1}, \"A\": 1}", doc);
+
+  (* With the option all are kept, and the last one counts. *)
+  JSON.Defaults(limits); limits.duplicates := TRUE;
+  data := Text.Encode("{\"a\":1,\"b\":2,\"a\":3,\"a\":4,\"c\":{\"x\":1,\"x\":2}}");
+  ASSERT((JSON.ParseBytesWithin(data, limits, doc, err) = JSON.Ok) & (JSON.Count(doc) = 5));
+  ASSERT((JSON.GetInt(doc, "a", n) = JSON.Ok) & (n = 4));
+  ASSERT(JSON.FormatBytes(doc, 0) = data);
+  ASSERT((JSON.SetInt(doc, "a", 5) = JSON.Ok) & (JSON.Format(doc) = "{\"b\":2,\"a\":5,\"c\":{\"x\":1,\"x\":2}}"));
+  ASSERT((JSON.Remove(doc, "c.x") = JSON.Ok) & (JSON.Format(doc) = "{\"b\":2,\"a\":5,\"c\":{}}"))
+END Twins;
+
+(* No message holds any of a value, however the text is broken. *)
+PROCEDURE Secrets;
+CONST Doc = "{\"a\": \"hunter\\u0032\", \"b\": [\"hunter2\", 12345678], \"c\": null}";
+VAR doc: JSON.Value; err: JSON.Error; head, tail, extra: STRING; i, k, broken: INTEGER;
+BEGIN
+  Good(Doc, doc); broken := 0;
+  FOR i := 0 TO LEN(Doc) - 1 DO
+    ASSERT(Text.Substr(Doc, 0, i, head) & Text.Substr(Doc, i + 1, LEN(Doc) - i - 1, tail));
+    FOR k := 0 TO 3 DO
+      CASE k OF 0: extra := "" | 1: extra := "\"" | 2: extra := "\n" | 3: extra := "{" END;
+      IF JSON.Parse(head + (extra + tail), doc, err) # JSON.Ok THEN INC(broken) END;
+      ASSERT((Text.Find(JSON.Explain(err), "unt") < 0) & (Text.Find(JSON.Explain(err), "345") < 0))
+    END
+  END;
+  ASSERT(broken > 100);
+  ASSERT(JSON.Parse("[", doc, err) = JSON.Syntax); err.name := "no\n.json";
+  ASSERT(JSON.Explain(err) = "no?.json, line 1, column 1: expected a closing ] for the array that starts here")
+END Secrets;
+
+PROCEDURE Paths;
+CONST Doc = "{\"server\": {\"port\": 8080, \"host\": \"localhost\", \"tls\": null, \"rate\": 0.5, \"on\": true}, \"users\": [{\"name\": \"Ada\"}, {}], \"a.b\": 1, \"[0]\": 2, \"\": 3, \"it's\": 4, \"é\\\"\\\\\\n😀\": 5, \"big\": 9223372036854775808, \"huge\": 1e400, \"tiny\": 1e-400, \"one\": 1.0, \"minus\": -0}";
+VAR doc, item, none, empty: JSON.Value; n, i: INTEGER; x: REAL; b: BOOLEAN; s: STRING;
+
+  PROCEDURE Asks(path: STRING; want: INTEGER);
+  BEGIN
+    n := -7; ASSERT((JSON.GetInt(doc, path, n) = want) & (n = -7));
+    x := -7.0; ASSERT((JSON.GetReal(doc, path, x) = want) & (x = -7.0));
+    s := "-7"; ASSERT((JSON.GetText(doc, path, s) = want) & (s = "-7"));
+    b := TRUE; ASSERT((JSON.GetBool(doc, path, b) = want) & b);
+    ASSERT((JSON.IntOr(doc, path, 7) = 7) & (JSON.RealOr(doc, path, 7.5) = 7.5) & (JSON.TextOr(doc, path, "7") = "7") & JSON.BoolOr(doc, path, TRUE))
+  END Asks;
+
+BEGIN
+  Good(Doc, doc);
+  ASSERT((JSON.GetInt(doc, "server.port", n) = JSON.Ok) & (n = 8080));
+  ASSERT((JSON.GetText(doc, "users[0].name", s) = JSON.Ok) & (s = "Ada"));
+  ASSERT((JSON.GetReal(doc, "server.rate", x) = JSON.Ok) & (x = 0.5));
+  ASSERT((JSON.GetBool(doc, "server.on", b) = JSON.Ok) & b & JSON.BoolOr(doc, "server.on", FALSE));
+  ASSERT((JSON.IntOr(doc, "server.port", 1) = 8080) & (JSON.RealOr(doc, "server.port", 1.0) = 8080.0) & (JSON.TextOr(doc, "server.host", "") = "localhost"));
+
+  (* Keys that a path could take for something else. *)
+  ASSERT((JSON.GetInt(doc, "'a.b'", n) = JSON.Ok) & (n = 1)); ASSERT((JSON.GetInt(doc, "\"[0]\"", n) = JSON.Ok) & (n = 2));
+  Good("{\"\\f\\b\\t\\r\\/\":6}", item); ASSERT((JSON.GetInt(item, "\"\\f\\b\\t\\r\\/\"", n) = JSON.Ok) & (n = 6)); ASSERT((JSON.Get(item, "\"\\u000c\\b\\t\\r/\"", item) = JSON.Ok) & (JSON.Key(item) = "\u{c}\u{8}\t\r/"));
+  ASSERT((JSON.GetInt(doc, "''", n) = JSON.Ok) & (n = 3)); ASSERT((JSON.GetInt(doc, "\"it's\"", n) = JSON.Ok) & (n = 4));
+  ASSERT((JSON.GetInt(doc, "\"\\u00e9\\\"\\\\\\n\\ud83d\\uDE00\"", n) = JSON.Ok) & (n = 5));
+  ASSERT((JSON.Quote("a-b_9") = "a-b_9") & (JSON.Quote("a.b") = "\"a.b\"") & (JSON.Quote("") = "\"\""));
+  ASSERT(JSON.Quote("\"\\\n\u{202e}é") = "\"\\\"\\\\\\u000a\\u202eé\"");
+  i := 0;
+  WHILE JSON.Next(doc, i, item) DO
+    ASSERT((JSON.Path(item) = JSON.Quote(JSON.Key(item))) & (JSON.Get(doc, JSON.Path(item), none) = JSON.Ok));
+    ASSERT(JSON.Key(none) = JSON.Key(item))
+  END;
+  ASSERT(i = 12);
+
+  Asks("server.portal", JSON.Missing); Asks("users[2]", JSON.Missing); Asks("users[99999999999999999999]", JSON.Missing);
+  Asks("server.tls.cert", JSON.Missing); Asks("server.tls[0]", JSON.Missing); Asks("a", JSON.Missing);
+  Asks("server", JSON.WrongType); Asks("server[0]", JSON.WrongType); Asks("users.name", JSON.WrongType); Asks("server.port.x", JSON.WrongType);
+  Asks("server.tls", JSON.WrongType); Asks("", JSON.WrongType);
+  Asks(".", JSON.InvalidPath); Asks("server.", JSON.InvalidPath); Asks(".server", JSON.InvalidPath); Asks("server..port", JSON.InvalidPath);
+  Asks("users[", JSON.InvalidPath); Asks("users[]", JSON.InvalidPath); Asks("users[-1]", JSON.InvalidPath); Asks("users[0", JSON.InvalidPath);
+  Asks("users[0]name", JSON.InvalidPath); Asks("a b", JSON.InvalidPath); Asks("é", JSON.InvalidPath); Asks("'a", JSON.InvalidPath);
+  Asks("\"\\x\"", JSON.InvalidPath); Asks("\"\\ud83d\"", JSON.InvalidPath); Asks("\"\\ud83d\\u0041\"", JSON.InvalidPath); Asks("\"\\u12\"", JSON.InvalidPath);
+  Asks("nothing.here[", JSON.InvalidPath);
+
+  (* Numbers. *)
+  n := 7; ASSERT((JSON.GetInt(doc, "big", n) = JSON.Overflow) & (n = 7)); ASSERT((JSON.GetReal(doc, "big", x) = JSON.Ok) & (x = 9223372036854775808.0));
+  ASSERT((JSON.GetSource(doc, "big", s) = JSON.Ok) & (s = "9223372036854775808"));
+  x := 7.0; ASSERT((JSON.GetReal(doc, "huge", x) = JSON.Overflow) & (x = 7.0)); ASSERT((JSON.GetSource(doc, "huge", s) = JSON.Ok) & (s = "1e400"));
+  ASSERT((JSON.GetReal(doc, "tiny", x) = JSON.Overflow) & (x = 7.0)); ASSERT((JSON.GetSource(doc, "tiny", s) = JSON.Ok) & (s = "1e-400"));
+  ASSERT((JSON.GetInt(doc, "one", n) = JSON.Ok) & (n = 1)); ASSERT((JSON.GetInt(doc, "server.rate", n) = JSON.WrongType) & (n = 1) & (JSON.GetReal(doc, "one", x) = JSON.Ok) & (x = 1.0));
+  ASSERT((JSON.GetInt(doc, "minus", n) = JSON.Ok) & (n = 0));
+  ASSERT((JSON.GetReal(doc, "minus", x) = JSON.Ok) & (SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x)) < 0));
+  ASSERT((JSON.GetSource(doc, "server", s) = JSON.WrongType) & (JSON.GetSource(doc, "server.tls", s) = JSON.Ok) & (s = "null"));
+
+  (* Nothing was read. *)
+  item := none; ASSERT(JSON.Get(doc, "users[9]", item) = JSON.Missing); ASSERT(JSON.Key(item) = JSON.Key(none));
+  none := empty;
+  ASSERT((JSON.Get(none, "", item) = JSON.Missing) & (JSON.Kind(none) = JSON.None) & (JSON.Count(none) = 0) & (JSON.Line(none) = 0));
+  ASSERT((JSON.Path(none) = "") & (JSON.Key(none) = "") & (JSON.Format(none) = "") & (JSON.IntOr(none, "a", 3) = 3)); i := 0;
+  ASSERT(~JSON.Next(none, i, item) & (i = 0)); i := -1; ASSERT(~JSON.Next(doc, i, item) & (i = -1))
+END Paths;
+
+PROCEDURE Limits;
+VAR limits: JSON.Limits; doc: JSON.Value; err: JSON.Error;
+
+  PROCEDURE Within(text: STRING; bytes, depth, entries: INTEGER; sentence: STRING);
+  VAR want: INTEGER;
+  BEGIN
+    want := JSON.TooLarge; IF sentence = "no error" THEN want := JSON.Ok END;
+    limits.bytes := bytes; limits.depth := depth; limits.entries := entries;
+    ASSERT((JSON.ParseWithin(text, limits, doc, err) = want) & (JSON.Explain(err) = sentence));
+    ASSERT(JSON.ParseBytesWithin(Text.Encode(text), limits, doc, err) = want)
+  END Within;
+
+  PROCEDURE Refused(bytes, depth, entries: INTEGER);
+  BEGIN
+    limits.bytes := bytes; limits.depth := depth; limits.entries := entries;
+    ASSERT(JSON.ParseWithin("1", limits, doc, err) = JSON.InvalidRange);
+    ASSERT((JSON.Explain(err) = "the limits are out of range") & (err.offset = -1))
+  END Refused;
+
+BEGIN
+  JSON.Defaults(limits); ASSERT((limits.bytes = 16777216) & (limits.depth = 100) & (limits.entries = 2000000) & ~limits.duplicates);
+  Within("[1,[2]]", 7, 2, 4, "no error");
+  Within("[1,[2]]", 6, 2, 4, "the input is larger than the limit");
+  Within("[1,[2]]", 7, 1, 4, "line 1, column 4: this is nested deeper than the limit");
+  Within("[1,[2]]", 7, 2, 3, "line 1, column 5: there are more values than the limit");
+  Within("\"[[,,\\\",{\"", 11, 1, 1, "no error"); Within("[]", 2, 1, 1, "no error");
+  Within("[1,2,3,4,5,6]", 99, 9, 6, "line 1, column 12: there are more values than the limit");
+  Refused(0, 1, 1); Refused(1, 0, 1); Refused(1, 1, 0); Refused(-1, 1, 1);
+  Within("[1]", Largest, Largest, Largest, "no error")
+END Limits;
+
+(* With a limit from 2 GiB on, a document has places of twice the width. All must be as before, also with a part of the other width. *)
+PROCEDURE Wide;
+CONST Doc = "{\"a\":[1,{\"b\":\"é\",\"\":[]}],\"c\":{\"d\":[true,null,-1.5e+3,{}]},\"e\":\"\"}";
+VAR limits: JSON.Limits; wide, narrow, item, part, back: JSON.Value; err: JSON.Error; b: JSON.Builder; i: INTEGER; s: STRING;
+BEGIN
+  JSON.Defaults(limits); limits.bytes := 80000000H; ASSERT(JSON.ParseWithin(Doc, limits, wide, err) = JSON.Ok); Good(Doc, narrow);
+  ASSERT((JSON.Format(wide) = Doc) & (JSON.FormatIndented(wide, 3) = JSON.FormatIndented(narrow, 3)));
+  ASSERT((JSON.Get(wide, "c.d[2]", item) = JSON.Ok) & (JSON.Path(item) = "c.d[2]") & (JSON.Column(item) = 46) & (JSON.IntOr(item, "", 0) = -1500));
+  ASSERT((JSON.Get(narrow, "a", part) = JSON.Ok) & (JSON.Set(wide, "c.d[1]", part) = JSON.Ok));
+  s := "{\"a\":[1,{\"b\":\"é\",\"\":[]}],\"c\":{\"d\":[true,[1,{\"b\":\"é\",\"\":[]}],-1.5e+3,{}]},\"e\":\"\"}"; ASSERT(JSON.Format(wide) = s);
+  ASSERT((JSON.Get(wide, "c", part) = JSON.Ok) & (JSON.Set(narrow, "a[1]", part) = JSON.Ok) & (JSON.Get(narrow, "a[1].d[1][1].b", item) = JSON.Ok));
+  ASSERT((JSON.Path(item) = "a[1].d[1][1].b") & (JSON.TextOr(item, "", "") = "é")); ASSERT(JSON.SetInt(part, "x", 1) = JSON.Ok);
+  ASSERT(JSON.Format(part) = "{\"d\":[true,[1,{\"b\":\"é\",\"\":[]}],-1.5e+3,{}],\"x\":1}"); ASSERT(JSON.Format(wide) = s);
+  (* The first 33 places of 8 bytes are as long as 65 of 4. *)
+  JSON.BeginArray(b); FOR i := 0 TO 63 DO JSON.AddInt(b, i) END; JSON.EndArray(b); ASSERT(JSON.FinishValue(b, back, oops) = JSON.Ok);
+  FOR i := 0 TO 63 DO
+    ASSERT(JSON.Get(back, "[" + Text.FromInt(i) + "]", item) = JSON.Ok); part := wide; ASSERT(JSON.Set(part, "c", item) = JSON.Ok); ASSERT(JSON.IntOr(part, "c", -1) = i)
+  END;
+  i := 0; JSON.BeginArray(b); WHILE JSON.Next(wide, i, item) DO JSON.AddValue(b, item) END; JSON.EndArray(b);
+  ASSERT((JSON.FinishValue(b, back, oops) = JSON.Ok) & (JSON.Count(back) = 3) & (JSON.Format(back) = "[[1,{\"b\":\"é\",\"\":[]}],{\"d\":[true,[1,{\"b\":\"é\",\"\":[]}],-1.5e+3,{}]},\"\"]"));
+  ASSERT(JSON.ParseWithin("{\"a\":{\"x\":1,\"y\":[2,", limits, wide, err) = JSON.Syntax); ASSERT(err.cut)
+END Wide;
+
+PROCEDURE RealOf(doc: JSON.Value): REAL;
+RETURN JSON.RealOr(doc, "", 77.0)
+END RealOf;
+
+(* What a number is worth, and that none becomes another without a word. *)
+PROCEDURE Numbers;
+VAR doc: JSON.Value; b: JSON.Builder; s, zeros: STRING; i: INTEGER;
+
+  PROCEDURE Int(text: STRING; status, value: INTEGER);
+  VAR n: INTEGER;
+  BEGIN
+    Good(text, doc); n := 77; IF status # JSON.Ok THEN value := 77 END;
+    IF (JSON.GetInt(doc, "", n) # status) OR (n # value) THEN ASSERT(Console.ErrorLine(text + " " + Text.FromInt(n)) = 0) END;
+    n := 77; ASSERT((JSON.GetInt(doc, "", n) = status) & (n = value)); ASSERT((JSON.GetSource(doc, "", s) = JSON.Ok) & (s = text) & (JSON.Format(doc) = text))
+  END Int;
+
+  PROCEDURE Real(text: STRING; status: INTEGER; value: REAL);
+  VAR x: REAL;
+  BEGIN
+    Good(text, doc); x := 77.0; IF status # JSON.Ok THEN value := 77.0 END;
+    ASSERT((JSON.GetReal(doc, "", x) = status) & (x = value) & (JSON.GetSource(doc, "", s) = JSON.Ok) & (s = text))
+  END Real;
+
+BEGIN
+  Int("0", JSON.Ok, 0); Int("-0", JSON.Ok, 0); Int("-0.0", JSON.Ok, 0); Int("0e99999999999999999999999", JSON.Ok, 0); Int("0.000", JSON.Ok, 0);
+  Int("1.0", JSON.Ok, 1); Int("1E2", JSON.Ok, 100); Int("1e+2", JSON.Ok, 100); Int("-12.50e1", JSON.Ok, -125); Int("100.5e1", JSON.Ok, 1005); Int("1200e-2", JSON.Ok, 12);
+  Int("0.00012e5", JSON.Ok, 12); Int("10.0e-1", JSON.Ok, 1); Int("1005.00", JSON.Ok, 1005); Int("9000.0", JSON.Ok, 9000);
+  Int("1.5", JSON.WrongType, 0); Int("1e-1", JSON.WrongType, 0); Int("10e-2", JSON.WrongType, 0); Int("1e-400", JSON.WrongType, 0); Int("0.1", JSON.WrongType, 0);
+  Int("1e-99999999999999999999999", JSON.WrongType, 0); Int("100.05e1", JSON.WrongType, 0);
+  Int("9223372036854775807", JSON.Ok, 9223372036854775807); Int("-9223372036854775808", JSON.Ok, -9223372036854775807 - 1);
+  Int("9223372036854775807.0", JSON.Ok, 9223372036854775807); Int("-9.223372036854775808e18", JSON.Ok, -9223372036854775807 - 1); Int("922337203685477580.7E1", JSON.Ok, 9223372036854775807);
+  Int("9223372036854775808", JSON.Overflow, 0); Int("-9223372036854775809", JSON.Overflow, 0); Int("9.223372036854775808e18", JSON.Overflow, 0); Int("1e19", JSON.Overflow, 0);
+  Int("18446744073709551616", JSON.Overflow, 0); Int("1e400", JSON.Overflow, 0); Int("-1e99999999999999999999999", JSON.Overflow, 0); Int("123456789012345678901234567890", JSON.Overflow, 0);
+  Int("9007199254740993", JSON.Ok, 9007199254740993);
+  Real("9007199254740993", JSON.Ok, 9007199254740992.0); Real("1e400", JSON.Overflow, 0.0); Real("-1E400", JSON.Overflow, 0.0); Real("1e-400", JSON.Overflow, 0.0); Real("-0.1e-400", JSON.Overflow, 0.0);
+  Real("0e-400", JSON.Ok, 0.0); Real("0.0", JSON.Ok, 0.0); Real("5e-324", JSON.Ok, 5.0E-324); Real("1.7976931348623157e308", JSON.Ok, 1.7976931348623157E+308); Real("1.7976931348623159e308", JSON.Overflow, 0.0);
+  Real("0.1", JSON.Ok, 0.1); Real("0.1000000000000000055511151231257827021181583404541015625", JSON.Ok, 0.1);
+  Real("1e99999999999999999999999", JSON.Overflow, 0.0); Real("1e-99999999999999999999999", JSON.Overflow, 0.0); Real("0e99999999999999999999999", JSON.Ok, 0.0);
+  Real("-0", JSON.Ok, 0.0); ASSERT((JSON.SetReal(doc, "", RealOf(doc)) = JSON.Ok) & (JSON.Format(doc) = "-0.0"));
+  Real("18446744073709551616", JSON.Ok, 18446744073709551616.0);
+  (* Longer than any buffer. *)
+  zeros := "0"; FOR i := 1 TO 13 DO zeros := zeros + zeros END;
+  Int("1." + zeros, JSON.Ok, 1); Int("1." + zeros + "1", JSON.WrongType, 0); Int("0." + zeros + "7e8193", JSON.Ok, 7); Int("7" + zeros + "e-8192", JSON.Ok, 7); Int("1" + zeros, JSON.Overflow, 0);
+  Int("7" + zeros + zeros + "e-16384", JSON.Ok, 7); Int("0." + zeros + zeros + "7e16385", JSON.Ok, 7); Int("7e-1001", JSON.WrongType, 0); Int("0E5", JSON.Ok, 0); Real("0E5", JSON.Ok, 0.0); Real("-0.0E+7", JSON.Ok, 0.0);
+  Real("1." + zeros + "1", JSON.Ok, 1.0); Real("0." + zeros + "7e8193", JSON.Ok, 7.0); Real("0." + zeros + "7", JSON.Overflow, 0.0);
+  (* Written exactly as it is given. *)
+  Good("{}", doc); ASSERT((JSON.SetNumber(doc, "a", "1.10") = JSON.Ok) & (JSON.SetNumber(doc, "b", "123456789012345678901234567890") = JSON.Ok) & (JSON.SetNumber(doc, "c", "-0E-0") = JSON.Ok));
+  ASSERT(JSON.Format(doc) = "{\"a\":1.10,\"b\":123456789012345678901234567890,\"c\":-0E-0}"); ASSERT((JSON.Get(doc, "b", doc) = JSON.Ok) & (JSON.Kind(doc) = JSON.Integer));
+  Good("{\"c\":-0E-0}", doc); ASSERT((JSON.Get(doc, "c", doc) = JSON.Ok) & (JSON.Kind(doc) = JSON.Float));
+  FOR i := 0 TO 14 DO
+    CASE i OF 0: s := "" | 1: s := "-" | 2: s := "+1" | 3: s := "01" | 4: s := "-01" | 5: s := "1." | 6: s := ".5" | 7: s := "1e" | 8: s := "1e+" | 9: s := "NaN" | 10: s := "Infinity"
+    | 11: s := "1 " | 12: s := " 1" | 13: s := "1,2" | 14: s := "0x1" END;
+    ASSERT((JSON.SetNumber(doc, "", s) = JSON.Syntax) & (JSON.Format(doc) = "-0E-0")); JSON.AddNumber(b, s); ASSERT(JSON.Finish(b, zeros, oops) = JSON.Syntax);
+    ASSERT(JSON.Explain(oops) = "call 1: this is not a number of JSON"); ASSERT((JSON.Parse(s, doc, oops) = JSON.Ok) = (i = 11) OR (i = 12)); Good("-0E-0", doc)
+  END
+END Numbers;
+
+(* What a page of HTML could take for its own. *)
+PROCEDURE Pages;
+VAR doc, back, other: JSON.Value; s, t: STRING; i: INTEGER;
+BEGIN
+  Good("{\"</script>\":\"<!-- & \u{2028}\u{2029}\u{2027}\u{202a}é\\u0001\",\"n\":[1.50,true,null]}", doc);
+  ASSERT(JSON.Format(doc) = "{\"</script>\":\"<!-- & \u{2028}\u{2029}\u{2027}\u{202a}é\\u0001\",\"n\":[1.50,true,null]}"); s := JSON.FormatForHTML(doc);
+  ASSERT(s = "{\"\\u003c/script\\u003e\":\"\\u003c!-- \\u0026 \\u2028\\u2029\u{2027}\u{202a}é\\u0001\",\"n\":[1.50,true,null]}");
+  (* However it is written, nothing is left that could end the element, begin a comment or a section, or end a line of JavaScript. *)
+  Good("[\"</ScRiPt><script>\",\"<!--\",\"-->\",\"]]>\",\"<![CDATA[\",\"&lt;\",\"\u{2028}\",\"\u{2029}\",{\"</SCRIPT &\u{2028}\u{2029}>\":1}]", other); t := JSON.FormatForHTML(other);
+  ASSERT(t = "[\"\\u003c/ScRiPt\\u003e\\u003cscript\\u003e\",\"\\u003c!--\",\"--\\u003e\",\"]]\\u003e\",\"\\u003c![CDATA[\",\"\\u0026lt;\",\"\\u2028\",\"\\u2029\",{\"\\u003c/SCRIPT \\u0026\\u2028\\u2029\\u003e\":1}]");
+  FOR i := 0 TO LEN(t) - 1 DO ASSERT((t[i] # "<") & (t[i] # ">") & (t[i] # "&") & (ORD(t[i]) < 128)) END; Good(t, back); ASSERT(JSON.Format(back) = JSON.Format(other));
+  Good(s, back); ASSERT(JSON.Format(back) = JSON.Format(doc)); back := doc; ASSERT(JSON.Remove(back, "") = JSON.Ok); ASSERT(JSON.FormatForHTML(back) = "")
+END Pages;
+
+(* A variable may be the source and the target of a call. *)
+PROCEDURE Aliases;
+VAR doc, item, old: JSON.Value; err: JSON.Error; i: INTEGER; s: STRING;
+BEGIN
+  Good("{\"a\":{\"b\":[1,{\"c\":\"x\"}]},\"path\":\"a.b[0]\"}", doc); old := doc;
+  ASSERT(JSON.Get(doc, "a.b[1]", doc) = JSON.Ok); ASSERT((JSON.Format(doc) = "{\"c\":\"x\"}") & (JSON.Path(doc) = "a.b[1]"));
+  i := 0; ASSERT(JSON.Next(doc, i, doc) & (i = 1) & (JSON.Key(doc) = "c")); doc := old;
+  ASSERT(JSON.Set(doc, "a.b[0]", doc) = JSON.Ok); ASSERT(JSON.Format(doc) = "{\"a\":{\"b\":[{\"a\":{\"b\":[1,{\"c\":\"x\"}]},\"path\":\"a.b[0]\"},{\"c\":\"x\"}]},\"path\":\"a.b[0]\"}");
+  s := "path"; ASSERT((JSON.GetText(old, s, s) = JSON.Ok) & (s = "a.b[0]")); ASSERT((JSON.GetSource(old, s, s) = JSON.Ok) & (s = "1"));
+  ASSERT(JSON.Get(old, "a", item) = JSON.Ok); ASSERT(JSON.Set(item, "", item) = JSON.Ok); ASSERT((JSON.Path(item) = "") & (JSON.Format(item) = "{\"b\":[1,{\"c\":\"x\"}]}"));
+  err.name := "[1"; ASSERT(JSON.Parse(err.name, doc, err) = JSON.Syntax); ASSERT((err.name = "") & err.cut & (err.offset = 0));
+  err.name := "no-such-file"; ASSERT(JSON.LoadFile(err.name, doc, err) = JSON.FileMissing); ASSERT(err.name = "no-such-file")
+END Aliases;
+
+(* A text that is cut says so, and one that is wrong does not. *)
+PROCEDURE Cuts;
+CONST Doc = "{\"a\": [1.5, true, \"\\u00e9\\n\", null], \"b\": {\"c\": -2}}";
+VAR doc: JSON.Value; err: JSON.Error; i: INTEGER; s: STRING;
+BEGIN
+  FOR i := 0 TO LEN(Doc) - 1 DO ASSERT(Text.Substr(Doc, 0, i, s)); ASSERT(JSON.Parse(s, doc, err) = JSON.Syntax); ASSERT(err.cut) END;
+  ASSERT((JSON.Parse("[1,}", doc, err) = JSON.Syntax) & ~err.cut); ASSERT((JSON.Parse("[1] 2", doc, err) = JSON.Syntax) & ~err.cut);
+  ASSERT((JSON.Parse("{\"a\":1,\"a\":2", doc, err) = JSON.Duplicate) & ~err.cut)
+END Cuts;
+
+PROCEDURE Build;
+VAR b, copy: JSON.Builder; s, long: STRING; doc, part, none: JSON.Value; x: REAL; i: INTEGER;
+
+  PROCEDURE Fails(status: INTEGER);
+  BEGIN s := "kept"; ASSERT(JSON.Finish(b, s, oops) = status); ASSERT(s = "kept"); JSON.AddInt(b, 1); ASSERT((JSON.Finish(b, s, oops) = JSON.Ok) & (s = "1"))
+  END Fails;
+
+BEGIN
+  JSON.BeginMap(b);
+    JSON.PutText(b, "name", "Ada \"L\"\n"); JSON.PutInt(b, "least", -9223372036854775807 - 1); JSON.PutReal(b, "x", 0.1); JSON.PutReal(b, "zero", -0.0);
+    JSON.PutReal(b, "large", 1.0E+300); JSON.PutBool(b, "ok", TRUE); JSON.PutNull(b, "none"); JSON.PutNumber(b, "exact", "1.10");
+    JSON.AddKey(b, "list"); JSON.BeginArray(b); JSON.AddText(b, ""); JSON.BeginArray(b); JSON.EndArray(b); JSON.BeginMap(b); JSON.EndMap(b); JSON.EndArray(b);
+  JSON.EndMap(b); copy := b;
+  ASSERT(JSON.Finish(b, s, oops) = JSON.Ok);
+  ASSERT(s = "{\"name\":\"Ada \\\"L\\\"\\n\",\"least\":-9223372036854775808,\"x\":0.1,\"zero\":-0.0,\"large\":1e300,\"ok\":true,\"none\":null,\"exact\":1.10,\"list\":[\"\",[],{}]}");
+  ASSERT((JSON.FinishValue(copy, doc, oops) = JSON.Ok) & (JSON.Format(doc) = s));
+  ASSERT((JSON.GetReal(doc, "zero", x) = JSON.Ok) & (SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x)) < 0));
+
+  (* Values of a document, also a part of one, and long texts. *)
+  ASSERT(JSON.Get(doc, "list", part) = JSON.Ok); FOR i := 1 TO 200 DO long := long + "\u{1}é" END;
+  JSON.BeginArray(b); JSON.AddValue(b, part); JSON.BeginMap(b); JSON.PutValue(b, "it", part); JSON.PutText(b, long, long); JSON.EndMap(b); JSON.EndArray(b);
+  ASSERT(JSON.FinishValue(b, doc, oops) = JSON.Ok); ASSERT(JSON.TextOr(doc, "[1]." + JSON.Quote(long), "") = long);
+  ASSERT(JSON.Remove(doc, "[1]." + JSON.Quote(long)) = JSON.Ok);
+  ASSERT(JSON.FormatIndented(doc, 1) = "[\n [\n  \"\",\n  [],\n  {}\n ],\n {\n  \"it\": [\n   \"\",\n   [],\n   {}\n  ]\n }\n]");
+  ASSERT((JSON.FormatIndented(doc, 0) = JSON.Format(doc)) & (JSON.FormatBytes(doc, 1) = Text.Encode(JSON.FormatIndented(doc, 1))));
+
+  Fails(JSON.InvalidState); JSON.BeginArray(b); Fails(JSON.InvalidState); JSON.EndArray(b); Fails(JSON.InvalidState);
+  JSON.BeginMap(b); JSON.EndArray(b); Fails(JSON.InvalidState); JSON.BeginMap(b); JSON.AddInt(b, 1); Fails(JSON.InvalidState);
+  JSON.BeginMap(b); JSON.AddKey(b, "a"); JSON.EndMap(b); Fails(JSON.InvalidState); JSON.BeginArray(b); JSON.AddKey(b, "a"); Fails(JSON.InvalidState);
+  JSON.AddInt(b, 1); JSON.AddInt(b, 2); Fails(JSON.InvalidState); JSON.AddKey(b, "a"); Fails(JSON.InvalidState); JSON.AddValue(b, none); Fails(JSON.InvalidState);
+  JSON.AddNumber(b, "01"); Fails(JSON.Syntax); JSON.AddNumber(b, ""); Fails(JSON.Syntax); JSON.AddNumber(b, "NaN"); Fails(JSON.Syntax);
+  JSON.BeginMap(b); JSON.PutInt(b, "a", 1); JSON.PutInt(b, "a", 1); JSON.EndMap(b); Fails(JSON.Duplicate);
+  x := 0.0; JSON.AddReal(b, SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF8000000000000H))); Fails(JSON.InvalidValue);
+  JSON.AddReal(b, SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF0000000000000H))); JSON.EndMap(b); Fails(JSON.InvalidValue);
+
+  JSON.BeginArray(b); JSON.Reset(b); JSON.AddNull(b); ASSERT((JSON.Finish(b, s, oops) = JSON.Ok) & (s = "null"))
+END Build;
+
+(* Which call was wrong, and where. *)
+PROCEDURE Mistakes;
+VAR b: JSON.Builder; none, doc: JSON.Value; s: STRING; nan: REAL;
+
+  PROCEDURE Says(status: INTEGER; sentence: STRING);
+  BEGIN
+    s := "kept"; IF (JSON.Finish(b, s, oops) # status) OR (JSON.Explain(oops) # sentence) THEN ASSERT(Console.ErrorLine(JSON.Explain(oops)) = 0) END;
+    ASSERT((oops.code = status) & (JSON.Explain(oops) = sentence) & (s = "kept") & (oops.offset = -1) & (oops.line = 0) & ~oops.cut)
+  END Says;
+
+BEGIN
+  nan := SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF8000000000000H));
+  Says(JSON.InvalidState, "call 1: nothing was added");
+  JSON.BeginMap(b); JSON.AddKey(b, "users"); JSON.BeginArray(b); JSON.AddInt(b, 1); JSON.BeginMap(b); JSON.PutInt(b, "age", 1); JSON.AddInt(b, 2); JSON.AddInt(b, 3);
+  Says(JSON.InvalidState, "call 7, in users[1]: a value in an object needs a key before it");
+  JSON.BeginMap(b); JSON.PutInt(b, "a b", 1); JSON.AddKey(b, "c\n"); JSON.BeginMap(b); JSON.PutReal(b, "x", nan);
+  Says(JSON.InvalidValue, "call 5, in \"c\\u000a\": NaN and infinity cannot be written as JSON");
+  JSON.AddInt(b, 1); JSON.AddInt(b, 2); Says(JSON.InvalidState, "call 2: the document is already complete");
+  JSON.AddInt(b, 1); JSON.AddKey(b, "a"); Says(JSON.InvalidState, "call 2: the document is already complete");
+  JSON.AddKey(b, "a"); Says(JSON.InvalidState, "call 1: a key belongs only in an object"); JSON.BeginArray(b); JSON.AddKey(b, "a"); Says(JSON.InvalidState, "call 2: a key belongs only in an object");
+  JSON.BeginMap(b); JSON.AddKey(b, "a"); JSON.AddKey(b, "b"); Says(JSON.InvalidState, "call 3: the key before this has no value");
+  JSON.BeginMap(b); JSON.AddKey(b, "a"); JSON.EndMap(b); Says(JSON.InvalidState, "call 3: the key before this has no value");
+  JSON.BeginMap(b); JSON.AddKey(b, "a"); Says(JSON.InvalidState, "call 3: the key before this has no value");
+  JSON.EndMap(b); Says(JSON.InvalidState, "call 1: there is no object to end here"); JSON.BeginMap(b); JSON.EndArray(b); Says(JSON.InvalidState, "call 2: there is no array to end here");
+  JSON.BeginArray(b); JSON.BeginArray(b); JSON.EndArray(b); JSON.AddNull(b); JSON.BeginArray(b); Says(JSON.InvalidState, "call 6, in [2]: an array or an object is not ended");
+  JSON.BeginMap(b); JSON.PutValue(b, "a", none); Says(JSON.InvalidState, "call 2: nothing was read into this value");
+  JSON.BeginMap(b); JSON.AddKey(b, "l"); JSON.BeginArray(b); JSON.BeginMap(b); JSON.PutInt(b, "k", 1); JSON.PutInt(b, "k", 1); JSON.EndMap(b); JSON.EndArray(b); JSON.EndMap(b);
+  Says(JSON.Duplicate, "the key l[0].k is there twice"); ASSERT(oops.key = "l[0].k");
+  JSON.BeginMap(b); JSON.PutInt(b, "k", 1); JSON.PutInt(b, "k", 1); JSON.AddInt(b, 1); Says(JSON.Duplicate, "the key k is there twice");
+  (* A failure leaves doc, and the Builder starts again. *)
+  Good("[1]", doc); ASSERT((JSON.FinishValue(b, doc, oops) = JSON.InvalidState) & (JSON.Format(doc) = "[1]"));
+  JSON.AddText(b, "x"); ASSERT((JSON.Finish(b, s, oops) = JSON.Ok) & (s = "\"x\"") & (JSON.Explain(oops) = "no error"))
+END Mistakes;
+
+(* Long names: in a path that is not ASCII, and in a sentence, where a name is cut after 200 characters. *)
+PROCEDURE Long;
+VAR doc: JSON.Value; err: JSON.Error; b: JSON.Builder; key, s: STRING; i, code: INTEGER;
+BEGIN
+  key := "\u{1f600}€é"; FOR i := 1 TO 11 DO key := key + key END;                    (* 6144 characters, 18432 bytes *)
+  ASSERT((JSON.SetInt(doc, "'" + key + "'", 7) = JSON.Ok) & (JSON.IntOr(doc, "'" + key + "'", 0) = 7)); ASSERT(JSON.Format(doc) = "{\"" + key + "\":7}");
+  ASSERT(Text.Substr(key, 0, 251, key)); ASSERT(JSON.Remove(doc, "") = JSON.Ok);
+  ASSERT((JSON.SetInt(doc, "x['" + key + "']", 7) = JSON.InvalidPath) & (JSON.SetInt(doc, "'" + key + "'.'" + key + "'[0]", 7) = JSON.Ok)); ASSERT(JSON.Format(doc) = "{\"" + key + "\":{\"" + key + "\":[7]}}");
+  FOR i := 199 TO 201 DO
+    s := ""; WHILE LEN(s) < i DO s := s + "k" END; ASSERT(JSON.Parse("{\"" + s + "\":1,\"" + s + "\":2}", doc, err) = JSON.Duplicate); ASSERT(err.key = s);
+    key := s; IF i > 200 THEN ASSERT(Text.Substr(s, 0, 200, key)); key := key + "..." END;
+    ASSERT(JSON.Explain(err) = "line 1, column " + Text.FromInt(i + 7) + ": the key " + key + " is already defined on line 1");
+    JSON.BeginMap(b); JSON.AddKey(b, s); JSON.BeginArray(b); JSON.EndMap(b); ASSERT(JSON.Finish(b, s, err) = JSON.InvalidState); ASSERT(JSON.Explain(err) = "call 4, in " + key + ": there is no object to end here")
+  END;
+  code := JSON.FileFailed("a\nb", Files.StorageFull, TRUE, err); ASSERT((code = JSON.CannotWrite) & (err.code = code) & (err.name = "a\nb") & (JSON.Explain(err) = "a?b: there is no space left for the file"));
+  err.name := "x"; code := JSON.FileFailed(err.name, Files.Denied, FALSE, err); ASSERT((code = JSON.CannotRead) & (JSON.Explain(err) = "x: no permission to read the file"))
+END Long;
+
+PROCEDURE Change;
+VAR doc, old, part, deep, none: JSON.Value; i: INTEGER; s: STRING; b: JSON.Builder;
+BEGIN
+  (* From nothing. *)
+  ASSERT(JSON.SetText(doc, "user.name", "Ada") = JSON.Ok); ASSERT(JSON.SetInt(doc, "user.langs[0].year", 1843) = JSON.Ok);
+  ASSERT(JSON.SetBool(doc, "user.'a.b'", TRUE) = JSON.Ok); ASSERT(JSON.Format(doc) = "{\"user\":{\"name\":\"Ada\",\"langs\":[{\"year\":1843}],\"a.b\":true}}");
+  (* Places that were read stay. *)
+  Good("{\"a\": 1,\n \"b\": [true,\n null]}", doc); old := doc; ASSERT(JSON.SetReal(doc, "b[0]", 2.5) = JSON.Ok);
+  ASSERT((JSON.Get(doc, "b[1]", part) = JSON.Ok) & (JSON.Line(part) = 3) & (JSON.Column(part) = 2));
+  ASSERT((JSON.Get(doc, "b", part) = JSON.Ok) & (JSON.Line(part) = 2)); ASSERT((JSON.Get(doc, "b[0]", part) = JSON.Ok) & (JSON.Line(part) = 0));
+  ASSERT((JSON.Format(doc) = "{\"a\":1,\"b\":[2.5,null]}") & (JSON.Format(old) = "{\"a\":1,\"b\":[true,null]}"));
+  (* A part becomes a document of its own. *)
+  ASSERT(JSON.Get(old, "b", part) = JSON.Ok); ASSERT(JSON.SetNull(part, "[2]") = JSON.Ok); ASSERT((JSON.Format(part) = "[true,null,null]") & (JSON.Path(part) = ""));
+  (* It keeps its places in the text that it is from. *)
+  Good("[0,\n {\"k\":\n  [5, 6]}]", deep); ASSERT((JSON.Get(deep, "[1]", deep) = JSON.Ok) & (JSON.SetInt(deep, "new", 1) = JSON.Ok)); ASSERT((JSON.Line(deep) = 2) & (JSON.Column(deep) = 2));
+  ASSERT((JSON.Get(deep, "k", none) = JSON.Ok) & (JSON.Line(none) = 2) & (JSON.Column(none) = 3)); ASSERT((JSON.Get(deep, "k[1]", none) = JSON.Ok) & (JSON.Line(none) = 3) & (JSON.Column(none) = 7));
+  ASSERT((JSON.Get(deep, "new", none) = JSON.Ok) & (JSON.Line(none) = 0)); ASSERT(JSON.Remove(none, "") = JSON.Ok);
+  ASSERT(JSON.Format(old) = "{\"a\":1,\"b\":[true,null]}"); ASSERT((JSON.Set(doc, "b[1]", part) = JSON.Ok) & (JSON.Set(doc, "c", doc) = JSON.Ok));
+  ASSERT(JSON.Format(doc) = "{\"a\":1,\"b\":[2.5,[true,null,null]],\"c\":{\"a\":1,\"b\":[2.5,[true,null,null]]}}");
+  ASSERT((JSON.Remove(doc, "b") = JSON.Ok) & (JSON.Remove(doc, "c.b[1][0]") = JSON.Ok) & (JSON.Remove(doc, "a") = JSON.Ok));
+  ASSERT(JSON.Format(doc) = "{\"c\":{\"a\":1,\"b\":[2.5,[null,null]]}}");
+  (* A failure changes nothing. *)
+  s := JSON.Format(doc); ASSERT(JSON.SetInt(doc, "c.b[3]", 1) = JSON.Missing); ASSERT(JSON.SetInt(doc, "c.x[1]", 1) = JSON.Missing);
+  ASSERT(JSON.SetInt(doc, "c.a.x", 1) = JSON.WrongType); ASSERT(JSON.SetInt(doc, "c[0]", 1) = JSON.WrongType); ASSERT(JSON.SetInt(doc, "c.", 1) = JSON.InvalidPath);
+  ASSERT(JSON.SetInt(doc, "z.", 1) = JSON.InvalidPath); ASSERT(JSON.Remove(doc, "z") = JSON.Missing); ASSERT(JSON.Remove(doc, "c.b[2]") = JSON.Missing);
+  ASSERT(JSON.SetReal(doc, "c", SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, 7FF0000000000000H))) = JSON.InvalidValue);
+  ASSERT((JSON.Set(doc, "c", none) = JSON.InvalidState) & (JSON.Format(doc) = s));
+  ASSERT((JSON.Remove(doc, "") = JSON.Ok) & (JSON.Kind(doc) = JSON.None) & (JSON.Remove(doc, "") = JSON.Missing));
+END Change;
+
+PROCEDURE FromFiles;
+VAR doc, none, empty: JSON.Value; err: JSON.Error; limits: JSON.Limits; n, why: INTEGER; report: Files.Report; text: STRING;
+BEGIN
+  ASSERT(Files.WriteText("bad.json", "{\"port\": 9000,\n \"port\": 9001}", report) = IO.Ok);
+  ASSERT(JSON.SetInt(doc, "port", 9000) = JSON.Ok); ASSERT(JSON.SetText(doc, "tab", "\t\u{1}") = JSON.Ok);
+  ASSERT(JSON.SaveFile("good.json", doc, err) = JSON.Ok); ASSERT((err.code = JSON.Ok) & (err.name = "good.json"));
+  ASSERT(Files.ReadText("good.json", 1000, text, report) = IO.Ok); ASSERT(text = "{\n  \"port\": 9000,\n  \"tab\": \"\\t\\u0001\"\n}\n");
+  ASSERT((JSON.LoadFile("good.json", none, err) = JSON.Ok) & (JSON.Format(none) = JSON.Format(doc)) & (err.name = "good.json"));
+  (* Reading. *)
+  ASSERT(JSON.LoadFile("bad.json", doc, err) = JSON.Duplicate);
+  ASSERT(JSON.Explain(err) = "bad.json, line 2, column 2: the key port is already defined on line 1");
+  ASSERT(JSON.LoadFile("no\n.json", doc, err) = JSON.FileMissing); ASSERT(JSON.Explain(err) = "no?.json: the file does not exist");
+  ASSERT(JSON.LoadFile(".", doc, err) = JSON.CannotRead); ASSERT(JSON.Explain(err) = ".: this is a directory, not a file");
+  ASSERT(JSON.LoadFile("a\0b", doc, err) = JSON.CannotRead); ASSERT(JSON.Explain(err) = "a?b: this is not a valid file name");
+  JSON.Defaults(limits); limits.bytes := LEN(text); ASSERT(JSON.LoadFileWithin("good.json", limits, doc, err) = JSON.Ok); DEC(limits.bytes);
+  ASSERT(JSON.LoadFileWithin("good.json", limits, doc, err) = JSON.TooLarge); ASSERT(JSON.Explain(err) = "good.json: the input is larger than the limit");
+  limits.bytes := Largest; ASSERT(JSON.LoadFileWithin("good.json", limits, doc, err) = JSON.Ok);
+  limits.depth := -1; ASSERT((JSON.LoadFileWithin("good.json", limits, doc, err) = JSON.InvalidRange) & (err.name = "good.json"));
+  ASSERT((JSON.GetInt(doc, "port", n) = JSON.Ok) & (n = 9000));
+  (* Writing. A failure leaves the file that is there. *)
+  none := empty; ASSERT(JSON.SaveFile("good.json", none, err) = JSON.InvalidState);
+  ASSERT((JSON.LoadFile("good.json", none, err) = JSON.Ok) & (JSON.Format(none) = JSON.Format(doc)));
+  ASSERT(JSON.SaveFile("no-folder/x.json", doc, err) = JSON.CannotWrite); ASSERT(JSON.Explain(err) = "no-folder/x.json: the folder does not exist");
+  ASSERT(JSON.SaveFile(".", doc, err) = JSON.CannotWrite); ASSERT(err.offset = -1);
+  ASSERT(JSON.SaveFile("a\0b", doc, err) = JSON.CannotWrite); ASSERT(JSON.Explain(err) = "a?b: this is not a valid file name");
+  ASSERT(JSON.SetInt(doc, "port", 1) = JSON.Ok); ASSERT(JSON.SaveFile("good.json", doc, err) = JSON.Ok);
+  ASSERT((JSON.LoadFile("good.json", none, err) = JSON.Ok) & (JSON.IntOr(none, "port", 0) = 1));
+  ASSERT((Files.Remove("good.json", why) = IO.Ok) & (Files.Remove("bad.json", why) = IO.Ok))
+END FromFiles;
+
+PROCEDURE Names;
+VAR i: INTEGER;
+BEGIN
+  FOR i := JSON.Ok TO JSON.CannotWrite DO ASSERT((JSON.Describe(i) # "unknown status") = ((i <= JSON.CannotRead) OR (i >= JSON.InvalidState))) END;
+  ASSERT((JSON.KindName(JSON.Map) = "an object") & (JSON.KindName(JSON.Null) = "a null") & (JSON.KindName(JSON.None) = "nothing"));
+  ASSERT(JSON.Describe(-1) = "unknown status")
+END Names;
+
+PROCEDURE main(): INTEGER;
+BEGIN Messages; Twins; Secrets; Paths; Limits; Wide; Numbers; Pages; Aliases; Cuts; Mistakes; Build; Long; Change; FromFiles; Names;
+  ASSERT(Console.PrintLine("all checks passed") = 0)
+RETURN 0
+END main;
+END Main.

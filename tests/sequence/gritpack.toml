@@ -1,0 +1,11 @@
+[package]
+name = "json-test-sequence"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Values one after the other: in bytes that come in pieces and in files, with every end and every place."
+files = ["src/**"]
+
+[dependencies]
+"@oberon/json" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

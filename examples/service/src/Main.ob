@@ -1,0 +1,51 @@
+MODULE Main;
+(* Ask a document for values, walk through a list, change something, and build a new one. *)
+IMPORT JSON := JSON.Document, Console := IO.Console, Text;
+
+PROCEDURE Say(line: STRING);
+VAR ignored: INTEGER;
+BEGIN ignored := Console.PrintLine(line)
+END Say;
+
+PROCEDURE main(): INTEGER;
+VAR doc, users, user: JSON.Value; err: JSON.Error; b: JSON.Builder; status, port, i: INTEGER; text: STRING;
+BEGIN
+  status := JSON.LoadFile("service.json", doc, err); Say(JSON.Explain(err));
+  status := JSON.Parse("""
+    {
+      "server": {"host": "localhost", "port": 9000, "timeout": 2.5},
+      "users": [{"name": "Ada", "admin": true}, {"name": "Grace"}],
+      "weights": {"a.example": 3}
+    }
+    """, doc, err);
+  IF status # JSON.Ok THEN Say(JSON.Explain(err)) END;
+
+  (* One value: with a status if you must know, or with a default. *)
+  status := JSON.GetInt(doc, "server.port", port);
+  IF status # JSON.Ok THEN Say("server.port: " + JSON.Describe(status)) ELSE Say("port " + Text.FromInt(port)) END;
+  Say("retries " + Text.FromInt(JSON.IntOr(doc, "server.retries", 5)));
+  Say("weight " + Text.FromInt(JSON.IntOr(doc, "weights.'a.example'", 0)));
+
+  (* Every user. *)
+  IF JSON.Get(doc, "users", users) = JSON.Ok THEN
+    i := 0;
+    WHILE JSON.Next(users, i, user) DO
+      IF JSON.BoolOr(user, "admin", FALSE) THEN Say(JSON.TextOr(user, "name", "?") + " is an admin") END
+    END
+  END;
+
+  (* Change it. What the path needs is made. *)
+  IF JSON.SetText(doc, "users[2].name", "Edsger") = JSON.Ok THEN Say(JSON.TextOr(doc, "users[2].name", "?") + " is new") END;
+  IF JSON.Remove(doc, "users") = JSON.Ok THEN Say(JSON.FormatIndented(doc, 2)) END;
+
+  (* Build one. *)
+  JSON.BeginMap(b);
+    JSON.PutText(b, "title", "demo");
+    JSON.PutReal(b, "ratio", 0.1);
+    JSON.AddKey(b, "ports"); JSON.BeginArray(b); JSON.AddInt(b, 80); JSON.AddInt(b, 443); JSON.EndArray(b);
+  JSON.EndMap(b);
+  status := JSON.Finish(b, text, err);
+  IF status = JSON.Ok THEN Say(text) ELSE Say(JSON.Explain(err)) END
+RETURN status
+END main;
+END Main.

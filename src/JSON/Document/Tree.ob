@@ -1,0 +1,172 @@
+MODULE JSON.Document;
+(* Building the nodes of a document. Values wait as items, one after the other,
+   until the object or array around them ends. Then they get neighbouring
+   places in the nodes, and only the object or array itself waits on. The first
+   item is always the whole document. *)
+IMPORT Bytes, Math, Strings := Text, UTF8 := Text.UTF8;
+
+CONST Run = 8;             (* Sorted by insertion before runs are merged. *)
+
+TYPE
+  Tree = RECORD
+    width: INTEGER;        (* Of a place in the nodes. *)
+    used: INTEGER;         (* Bytes of text. *)
+    waiting, placed: INTEGER;
+    next: Item;            (* The key and the place of the next value. *)
+    open: INTEGER;         (* The innermost item that has not ended, or -1. Its count is the one around it. *)
+    second, first: INTEGER (* The items with equal keys that Close found. *)
+  END;
+
+PROCEDURE Plant(VAR t: Tree; width: INTEGER);
+VAR blank: Tree;
+BEGIN blank.width := width; blank.open := -1; blank.second := -1; t := blank
+END Plant;
+
+(* ---- Keys ---- *)
+
+(* The key of a comes before the key of b. *)
+PROCEDURE Precedes(text: ARRAY OF BYTE; a, b: Item): BOOLEAN;
+VAR i, j, end, order: INTEGER;
+BEGIN
+  i := a.key; j := b.key; end := i + Math.Min(a.size, b.size); order := 0;
+  WHILE (order = 0) & (i < end) DO order := text[i] - text[j]; INC(i); INC(j) END;
+  IF order = 0 THEN order := a.size - b.size END
+RETURN order < 0
+END Precedes;
+
+(* Set order in the count items at from. Equal keys stay in their order. *)
+PROCEDURE Sort(text: ARRAY OF BYTE; VAR items: ARRAY OF Item; from, count: INTEGER);
+VAR low, mid, high, width, i, j, k: INTEGER;
+BEGIN
+  low := 0;
+  WHILE low < count DO
+    high := Math.Min(low + Run, count);
+    FOR i := low TO high - 1 DO
+      j := i;
+      WHILE (j > low) & Precedes(text, items[from + i], items[from + items[from + j - 1].order]) DO
+        items[from + j].order := items[from + j - 1].order; DEC(j)
+      END;
+      items[from + j].order := i
+    END;
+    low := high
+  END;
+  width := Run;
+  WHILE width < count DO
+    low := 0;
+    WHILE low + width < count DO
+      mid := low + width; high := Math.Min(mid + width, count);
+      IF Precedes(text, items[from + items[from + mid].order], items[from + items[from + mid - 1].order]) THEN
+        FOR i := low TO mid - 1 DO items[from + i].spare := items[from + i].order END;
+        i := low; j := mid; k := low;
+        WHILE i < mid DO
+          IF (j < high) & Precedes(text, items[from + items[from + j].order], items[from + items[from + i].spare]) THEN
+            items[from + k].order := items[from + j].order; INC(j)
+          ELSE items[from + k].order := items[from + i].spare; INC(i) END;
+          INC(k)
+        END
+      END;
+      low := high
+    END;
+    width := 2 * width
+  END
+END Sort;
+
+(* Find equal keys in sorted items: the second one that comes first in the
+   text, and the one before it. *)
+PROCEDURE FindTwins(VAR t: Tree; text: ARRAY OF BYTE; items: ARRAY OF Item; from, count: INTEGER);
+VAR i, a, b: INTEGER;
+BEGIN
+  t.second := -1;
+  FOR i := 1 TO count - 1 DO
+    a := from + items[from + i - 1].order; b := from + items[from + i].order;
+    IF ((t.second < 0) OR (b < t.second)) & ~Precedes(text, items[a], items[b]) THEN t.second := b; t.first := a END
+  END
+END FindTwins;
+
+(* ---- Adding values ---- *)
+
+PROCEDURE InMap(t: Tree; items: ARRAY OF Item): BOOLEAN;
+RETURN (t.open >= 0) & (items[t.open].kind = Map)
+END InMap;
+
+PROCEDURE Add(VAR t: Tree; VAR items: ARRAY OF Item; kind, first, count: INTEGER);
+BEGIN
+  t.next.kind := kind; t.next.first := first; t.next.count := count;
+  items[t.waiting] := t.next; INC(t.waiting)
+END Add;
+
+PROCEDURE Open(VAR t: Tree; VAR items: ARRAY OF Item; kind: INTEGER);
+BEGIN Add(t, items, kind, 0, t.open); t.open := t.waiting - 1
+END Open;
+
+(* Write the item to the next node. What is in it learns where it is. *)
+PROCEDURE Place(VAR t: Tree; VAR nodes: ARRAY OF BYTE; item: Item; order: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  nodes[t.placed * NodeSize(t.width)] := item.kind; PutField(nodes, t.width, t.placed, ParentAt, t.placed);
+  PutField(nodes, t.width, t.placed, LineAt, item.line); PutField(nodes, t.width, t.placed, ColumnAt, item.column);
+  PutField(nodes, t.width, t.placed, KeyAt, item.key); PutField(nodes, t.width, t.placed, KeySize, item.size);
+  PutField(nodes, t.width, t.placed, FirstAt, item.first); PutField(nodes, t.width, t.placed, CountAt, item.count);
+  PutField(nodes, t.width, t.placed, OrderAt, order);
+  IF (item.kind = Map) OR (item.kind = Array) THEN
+    FOR i := item.first TO item.first + item.count - 1 DO PutField(nodes, t.width, i, ParentAt, t.placed) END
+  END;
+  INC(t.placed)
+END Place;
+
+(* End the innermost object or array. With unique, FALSE for equal keys: then
+   nothing has happened but second and first. *)
+PROCEDURE Close(VAR t: Tree; text: ARRAY OF BYTE; VAR items: ARRAY OF Item; VAR nodes: ARRAY OF BYTE; unique: BOOLEAN): BOOLEAN;
+VAR last, from, count, i, order: INTEGER; map: BOOLEAN;
+BEGIN
+  last := t.open; from := last + 1; count := t.waiting - from; map := items[last].kind = Map; t.second := -1;
+  IF map THEN
+    Sort(text, items, from, count);
+    IF unique THEN FindTwins(t, text, items, from, count) END
+  END;
+  IF t.second < 0 THEN
+    t.open := items[last].count; items[last].first := t.placed; items[last].count := count; order := 0;
+    FOR i := from TO t.waiting - 1 DO IF map THEN order := items[i].order END; Place(t, nodes, items[i], order) END;
+    t.waiting := from
+  END
+RETURN t.second < 0
+END Close;
+
+(* The first item is the whole document. *)
+PROCEDURE Finished(VAR t: Tree; text: ARRAY OF BYTE; items: ARRAY OF Item; VAR nodes: ARRAY OF BYTE; VAR v: Value);
+VAR done: Value;
+BEGIN
+  Place(t, nodes, items[0], 0);
+  done.nodes := Frozen(nodes, t.placed * NodeSize(t.width)); done.text := Frozen(text, t.used); done.width := t.width;
+  done.at := t.placed - 1; done.kind := items[0].kind; done.first := items[0].first; done.count := items[0].count;
+  v := done
+END Finished;
+
+(* ---- After an error ---- *)
+
+(* From now on the count of an open item is the open one in it, or -1. The
+   first item is the outermost. *)
+PROCEDURE Turn(t: Tree; VAR items: ARRAY OF Item);
+VAR at, inner, outer: INTEGER;
+BEGIN
+  at := t.open; inner := -1;
+  WHILE at >= 0 DO outer := items[at].count; items[at].count := inner; inner := at; at := outer END
+END Turn;
+
+(* After Turn: where the item is, as Get takes it. All items around it are open. *)
+PROCEDURE PathOf(text: ARRAY OF BYTE; items: ARRAY OF Item; last: INTEGER): STRING;
+VAR s, key: STRING; part: Bytes.Range; around, i, at: INTEGER;
+BEGIN
+  i := 0;
+  WHILE i # last DO
+    around := i; i := items[around].count; IF (i < 0) OR (i > last) THEN i := last END;
+    IF items[around].kind = Array THEN s := TakeText(s) + ("[" + Strings.FromInt(i - around - 1) + "]")
+    ELSE
+      part.start := items[i].key; part.count := items[i].size;
+      ASSERT(Strings.DecodeField(text, part, key, at) = UTF8.Ok); key := Quote(key);
+      IF around = 0 THEN s := key ELSE s := TakeText(s) + ("." + key) END
+    END
+  END
+RETURN s
+END PathOf;
+END JSON.Document.

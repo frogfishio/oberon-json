@@ -1,0 +1,400 @@
+MODULE JSON.Document;
+(* Walking through a Value and reading it by path. *)
+IMPORT J := JSON, Math, Strings := Text;
+
+TYPE
+  (* A number of any length, in an array for the procedures of JSON. *)
+  NumberJob = RECORD (Job) digits: BYTES; ev: J.Event; real: BOOLEAN; int: INTEGER; x: REAL; status: INTEGER END;
+
+(* A place of the node at. *)
+PROCEDURE Field(v: Value; at, field: INTEGER): INTEGER;
+VAR i, k, x: INTEGER;
+BEGIN
+  i := at * NodeSize(v.width) + 1 + field * v.width; x := 0;
+  FOR k := v.width - 1 TO 0 BY -1 DO x := x * 256 + v.nodes[i + k] END
+RETURN x
+END Field;
+
+PROCEDURE GoTo(VAR v: Value; at: INTEGER);
+BEGIN v.at := at; v.kind := v.nodes[at * NodeSize(v.width)]; v.first := Field(v, at, FirstAt); v.count := Field(v, at, CountAt)
+END GoTo;
+
+(* ---- Walking ---- *)
+
+(** What a value is: Map, Array, String and so on. None for a Value that nothing was read into. *)
+PROCEDURE Kind*(v: Value): INTEGER;
+RETURN v.kind
+END Kind;
+
+(** A kind in words, with its article, for a message: "an object". *)
+PROCEDURE KindName*(kind: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE kind OF
+    Map: s := "an object"
+  | Array: s := "an array"
+  | String: s := "a string"
+  | Integer: s := "an integer"
+  | Float: s := "a float"
+  | Boolean: s := "a boolean"
+  | Null: s := "a null"
+  ELSE s := "nothing" END
+RETURN s
+END KindName;
+
+PROCEDURE IsContainer(kind: INTEGER): BOOLEAN;
+RETURN (kind = Map) OR (kind = Array)
+END IsContainer;
+
+(** How many values an array or an object has, and 0 for every other kind. *)
+PROCEDURE Count*(v: Value): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF IsContainer(v.kind) THEN n := v.count END
+RETURN n
+END Count;
+
+(** Take the value at `index` in an array or an object, in the order of the text, and add 1 to `index`. Start with 0, and call it in a
+    WHILE. FALSE when there is no such value; then `index` and `item` are unchanged. `Key` gives the key of `item`. *)
+PROCEDURE Next*(v: Value; VAR index: INTEGER; VAR item: Value): BOOLEAN;
+VAR found: BOOLEAN; w: Value;
+BEGIN
+  found := (index >= 0) & (index < Count(v));
+  IF found THEN w := v; GoTo(w, v.first + index); INC(index); item := w END
+RETURN found
+END Next;
+
+(** The line in the input, from 1, of the key that names `v`, or of `v` itself in an array. 0 for None, for a value that a Builder or a Set
+    call made. *)
+PROCEDURE Line*(v: Value): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF v.kind # None THEN n := Field(v, v.at, LineAt) END
+RETURN n
+END Line;
+
+(** The column of the same place, from 1 and in characters, or 0. *)
+PROCEDURE Column*(v: Value): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF v.kind # None THEN n := Field(v, v.at, ColumnAt) END
+RETURN n
+END Column;
+
+PROCEDURE KeyOf(v: Value; at: INTEGER): STRING;
+RETURN Decoded(v.text, Field(v, at, KeyAt), Field(v, at, KeySize))
+END KeyOf;
+
+(** The key of `v` in its object, as it is, without quotes and escapes. Empty for the empty key too, for a value in an array, and for a
+    whole document. *)
+PROCEDURE Key*(v: Value): STRING;
+VAR s: STRING;
+BEGIN IF v.kind # None THEN s := KeyOf(v, v.at) END
+RETURN s
+END Key;
+
+PROCEDURE IsBare(c: INTEGER): BOOLEAN;
+RETURN IsLetter(c) OR IsDigit(c) OR (c = ORD("-")) OR (c = ORD("_"))
+END IsBare;
+
+(* In double quotes, with the escapes of JSON. *)
+PROCEDURE Quoted(key: STRING): STRING;
+VAR s, digits, part: STRING; i, c, from: INTEGER;
+BEGIN
+  s := "\""; from := 0;                          (* the characters from there are not in s yet *)
+  FOR i := 0 TO LEN(key) - 1 DO
+    c := ORD(key[i]);
+    IF (c = ORD("\"")) OR (c = ORD("\\")) OR IsUnsafe(c) THEN
+      ASSERT(Strings.Substr(key, from, i - from, part)); from := i + 1;
+      IF IsUnsafe(c) THEN
+        digits := "000" + Strings.FromIntBase(c, 16); ASSERT(Strings.Substr(digits, LEN(digits) - 4, 4, digits));
+        part := part + ("\\u" + digits)
+      ELSE part := part + ("\\" + STR(key[i])) END;
+      s := TakeText(s) + part
+    END
+  END;
+  ASSERT(Strings.Substr(key, from, LEN(key) - from, part)); s := TakeText(s) + (part + "\"")
+RETURN s
+END Quoted;
+
+(** A key as a path has it: in quotes unless it has only letters, digits, - and _. Use it to build a path from a key that you do not
+    know: Quote(user) + ".age". *)
+PROCEDURE Quote*(key: STRING): STRING;
+VAR s: STRING; i: INTEGER; bare: BOOLEAN;
+BEGIN
+  bare := LEN(key) > 0; i := 0;
+  WHILE bare & (i < LEN(key)) DO bare := IsBare(ORD(key[i])); INC(i) END;
+  IF bare THEN s := key ELSE s := Quoted(key) END
+RETURN s
+END Quote;
+
+(** Where `v` is in its document, such as users[0].name. `Get` finds `v` again by it, but for a key that is there twice. Empty for the
+    document itself. *)
+PROCEDURE Path*(v: Value): STRING;
+VAR s: STRING; steps: BYTES; block: ARRAY 8 OF BYTE; i, k, n, at, around: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  IF v.kind # None THEN
+    at := v.at; around := Field(v, at, ParentAt);
+    WHILE around # at DO                           (* gather the way out, as eight bytes for each node *)
+      n := at; FOR k := 0 TO 7 DO block[k] := n MOD 256; n := n DIV 256 END;   (* LIMITS.md#fixed-by-the-standard *)
+      steps := Take(steps) + BYTES(block); at := around; around := Field(v, at, ParentAt)
+    END;
+    FOR i := LEN(steps) DIV 8 - 1 TO 0 BY -1 DO    (* at is around n *)   (* LIMITS.md#fixed-by-the-standard *)
+      n := 0; FOR k := 7 TO 0 BY -1 DO n := n * 256 + steps[8 * i + k] END;   (* LIMITS.md#fixed-by-the-standard *)
+      IF v.nodes[at * NodeSize(v.width)] = Array THEN s := TakeText(s) + ("[" + Strings.FromInt(n - Field(v, at, FirstAt)) + "]")
+      ELSIF s = "" THEN s := Quote(KeyOf(v, n))
+      ELSE s := TakeText(s) + ("." + Quote(KeyOf(v, n))) END;
+      at := n
+    END
+  END
+RETURN s
+END Path;
+
+(* ---- Paths ---- *)
+
+PROCEDURE CharAt(s: STRING; at: INTEGER): INTEGER;
+VAR c: INTEGER;
+BEGIN c := -1; IF at < LEN(s) THEN c := ORD(s[at]) END
+RETURN c
+END CharAt;
+
+(* Four hexadecimal digits, or -1. *)
+PROCEDURE HexAt(s: STRING; at: INTEGER): INTEGER;
+VAR i, c, n: INTEGER;
+BEGIN
+  n := 0; i := 0;
+  WHILE (n >= 0) & (i < 4) DO   (* LIMITS.md#fixed-by-the-standard *)
+    c := CharAt(s, at + i); INC(i);
+    IF ~IsHex(c) THEN n := -1 ELSIF IsDigit(c) THEN n := 16 * n + c - 48 ELSE n := 16 * n + c MOD 32 + 9 END
+  END
+RETURN n
+END HexAt;
+
+(* One key in quotes. In double quotes it has the escapes of JSON, in single
+   quotes none. *)
+PROCEDURE QuotedKey(path: STRING; VAR at: INTEGER; VAR key: STRING): BOOLEAN;
+VAR s, part: STRING; quote, c, low, from: INTEGER; ok: BOOLEAN;
+BEGIN
+  quote := CharAt(path, at); INC(at); from := at; ok := TRUE;
+  WHILE ok & (CharAt(path, at) # quote) DO
+    c := CharAt(path, at);
+    IF c < 0 THEN ok := FALSE
+    ELSIF (c = ORD("\\")) & (quote = ORD("\"")) THEN
+      ASSERT(Strings.Substr(path, from, at - from, part)); c := CharAt(path, at + 1); INC(at, 2);
+      IF c = ORD("b") THEN c := 8 ELSIF c = ORD("f") THEN c := 12 ELSIF c = ORD("n") THEN c := 10
+      ELSIF c = ORD("r") THEN c := 13 ELSIF c = ORD("t") THEN c := 9
+      ELSIF c = ORD("u") THEN
+        c := HexAt(path, at); INC(at, 4);
+        IF (c >= 0D800H) & (c < 0DC00H) & (CharAt(path, at) = ORD("\\")) & (CharAt(path, at + 1) = ORD("u")) THEN
+          low := HexAt(path, at + 2); INC(at, 6);
+          IF (low >= 0DC00H) & (low < 0E000H) THEN c := 10000H + (c - 0D800H) * 1024 + low - 0DC00H ELSE c := -1 END
+        END
+      ELSIF ~IsEscape(c) THEN c := -1 END;
+      ok := (c >= 0) & ((c < 0D800H) OR (c >= 0E000H)); from := at;
+      IF ok THEN s := TakeText(s) + (part + STR(CHR(c))) END
+    ELSE INC(at) END
+  END;
+  IF ok THEN ASSERT(Strings.Substr(path, from, at - from, part)); key := TakeText(s) + part; INC(at) END
+RETURN ok
+END QuotedKey;
+
+(* The step at the place at, which moves past it: a key, or an index from 0.
+   index is -1 for a key. FALSE if the path is wrong there. *)
+PROCEDURE NextStep(path: STRING; VAR at: INTEGER; VAR key: STRING; VAR index: INTEGER): BOOLEAN;
+CONST Largest = 7FFFFFFFFFFFFFFFH;   (* LIMITS.md#fixed-by-the-standard *)
+VAR ok: BOOLEAN; from, digit: INTEGER;
+BEGIN
+  index := -1;
+  IF path[at] = "[" THEN
+    INC(at); from := at; index := 0;
+    WHILE IsDigit(CharAt(path, at)) DO
+      digit := ORD(path[at]) - 48; INC(at); IF index <= (Largest - digit) DIV 10 THEN index := 10 * index + digit ELSE index := Largest END   (* LIMITS.md#fixed-by-the-standard *)
+    END;
+    ok := (at > from) & (CharAt(path, at) = ORD("]")); INC(at)
+  ELSE
+    ok := TRUE; IF at > 0 THEN ok := path[at] = "."; INC(at) END;
+    IF ok & ((CharAt(path, at) = ORD("\"")) OR (CharAt(path, at) = ORD("'"))) THEN ok := QuotedKey(path, at, key)
+    ELSIF ok THEN
+      from := at; WHILE IsBare(CharAt(path, at)) DO INC(at) END;
+      ok := at > from; IF ok THEN ASSERT(Strings.Substr(path, from, at - from, key)) END
+    END
+  END
+RETURN ok
+END NextStep;
+
+(* Below, at or above 0: key before, equal to or after the key of the node at.
+   same bytes at the start are known to be equal, and then how many are. *)
+PROCEDURE CompareKey(key: BYTES; v: Value; at: INTEGER; VAR same: INTEGER): INTEGER;
+VAR start, size, order: INTEGER;
+BEGIN
+  start := Field(v, at, KeyAt); size := Field(v, at, KeySize); order := 0;
+  WHILE (order = 0) & (same < LEN(key)) & (same < size) DO
+    order := key[same] - v.text[start + same]; IF order = 0 THEN INC(same) END
+  END;
+  IF order = 0 THEN order := LEN(key) - size END
+RETURN order
+END CompareKey;
+
+(* Go from item to its key, or to its position if index is not -1. Below a null
+   there is nothing, as below an empty object. *)
+PROCEDURE Enter(VAR item: Value; key: STRING; index: INTEGER): INTEGER;
+VAR status, low, high, mid, at, below, above, same: INTEGER; name: BYTES;
+BEGIN
+  status := Missing;
+  IF (item.kind # None) & (item.kind # Null) THEN
+    IF (index < 0) & (item.kind # Map) OR (index >= 0) & (item.kind # Array) THEN status := WrongType
+    ELSIF index >= 0 THEN IF Next(item, index, item) THEN status := Ok END
+    ELSE
+      (* The last of the keys that are not after this one, in sorted order. All
+         keys in between start as both ends do, so that part is not compared
+         again. *)
+      name := Encoded(key); low := 0; high := item.count; below := 0; above := 0;
+      WHILE low < high DO
+        mid := (low + high) DIV 2; same := Math.Min(below, above);
+        IF CompareKey(name, item, item.first + Field(item, item.first + mid, OrderAt), same) < 0 THEN high := mid; above := same
+        ELSE low := mid + 1; below := same END
+      END;
+      IF low > 0 THEN
+        at := item.first + Field(item, item.first + low - 1, OrderAt);
+        same := 0; IF CompareKey(name, item, at, same) = 0 THEN GoTo(item, at); status := Ok END
+      END
+    END
+  END
+RETURN status
+END Enter;
+
+(* ---- Reading by path ---- *)
+
+(** The value at `path` in `v`. The empty path is `v` itself.
+
+    A path is one step after the other: a key, or [n] for a position in an array, from 0: users[0].'a.example'.port. A dot stands only
+    before a key that is not the first step, never before [. A key that has more than letters, digits, - and _ stands in quotes, as `Quote`
+    writes it. In double quotes it has the escapes of JSON, so "a\"b\\c" is the key a"b\c. In single quotes nothing is an escape, so
+    'a"b\c' is the same key, and a key with a ' cannot be written like this.
+
+    Missing if there is nothing: no such key or index, or a null on the way. WrongType if a step does not fit, such as a key where an array
+    is. InvalidPath if it is not written like this. `item` changes only on Ok. *)
+PROCEDURE Get*(v: Value; path: STRING; VAR item: Value): INTEGER;
+VAR found: Value; status, at, index: INTEGER; key: STRING; valid: BOOLEAN;
+BEGIN
+  found := v; valid := TRUE; status := Ok; at := 0;
+  IF v.kind = None THEN status := Missing END;
+  WHILE valid & (at < LEN(path)) DO
+    valid := NextStep(path, at, key, index);
+    IF valid & (status = Ok) THEN status := Enter(found, key, index) END
+  END;
+  IF ~valid THEN status := InvalidPath ELSIF status = Ok THEN item := found END
+RETURN status
+END Get;
+
+PROCEDURE GetKind(v: Value; path: STRING; kind: INTEGER; VAR item: Value): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Get(v, path, item);
+  IF (status = Ok) & (item.kind # kind) THEN status := WrongType END
+RETURN status
+END GetKind;
+
+PROCEDURE Weigh(VAR job: NumberJob; digits: ARRAY OF BYTE);
+BEGIN IF job.real THEN job.status := J.AsReal(job.ev, digits, job.x) ELSE job.status := J.AsInt(job.ev, digits, job.int) END
+END Weigh;
+
+PROCEDURE NumberWork(VAR job: Job; VAR text, stage: ARRAY OF BYTE; VAR items: ARRAY OF Item; VAR a, b: ARRAY OF BYTE);
+BEGIN a := job(NumberJob).digits; Weigh(job(NumberJob), a); job.done := TRUE
+END NumberWork;
+
+(* What the number at path is worth. *)
+PROCEDURE NumberAt(v: Value; path: STRING; VAR job: NumberJob): INTEGER;
+VAR item: Value; status, i: INTEGER; block: ARRAY 64 OF BYTE;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  status := Get(v, path, item);
+  IF (status = Ok) & (item.kind # Integer) & (item.kind # Float) THEN status := WrongType END;
+  IF status = Ok THEN
+    job.ev.kind := item.kind; job.ev.count := item.count;
+    IF item.count <= LEN(block) THEN FOR i := 0 TO item.count - 1 DO block[i] := item.text[item.first + i] END; Weigh(job, block); status := job.status
+    ELSE
+      job.digits := Slice(item.text, item.first, item.count); WithText(item.count, job, NumberWork);
+      IF job.done THEN status := job.status ELSE status := NoSpace END
+    END
+  END
+RETURN status
+END NumberAt;
+
+(** The integer at `path`, however it is written: 100, 100.0 and 1e2 are all 100, because JSON has only one kind of number and many programs
+    write a point after every one. -0 is 0. Nothing is rounded: WrongType for a number that is not whole, such as 1.5, and Overflow if it
+    does not fit in an INTEGER; `GetSource` has its digits then. `value` changes only on Ok. *)
+PROCEDURE GetInt*(v: Value; path: STRING; VAR value: INTEGER): INTEGER;
+VAR job: NumberJob; status: INTEGER;
+BEGIN job.real := FALSE; status := NumberAt(v, path, job); IF status = Ok THEN value := job.int END
+RETURN status
+END GetInt;
+
+(** The REAL that is nearest to the number at `path`, which can be an integer too. A REAL has about 16 digits, so 9007199254740993 gives
+    9007199254740992.0: for an id or an amount of money take `GetInt` or `GetSource`. Overflow if it is beyond the largest REAL, such as
+    1e400, or so small that it would become 0, such as 1e-400. `value` changes only on Ok. *)
+PROCEDURE GetReal*(v: Value; path: STRING; VAR value: REAL): INTEGER;
+VAR job: NumberJob; status: INTEGER;
+BEGIN job.real := TRUE; status := NumberAt(v, path, job); IF status = Ok THEN value := job.x END
+RETURN status
+END GetReal;
+
+(** The boolean at `path`. `value` changes only on Ok. *)
+PROCEDURE GetBool*(v: Value; path: STRING; VAR value: BOOLEAN): INTEGER;
+VAR item: Value; status: INTEGER;
+BEGIN
+  status := GetKind(v, path, Boolean, item);
+  IF status = Ok THEN value := item.count = 1 END
+RETURN status
+END GetBool;
+
+(** The string at `path`. It can hold every character, also U+0000. `value` changes only on Ok. *)
+PROCEDURE GetText*(v: Value; path: STRING; VAR value: STRING): INTEGER;
+VAR item: Value; status: INTEGER;
+BEGIN
+  status := GetKind(v, path, String, item);
+  IF status = Ok THEN value := Decoded(item.text, item.first, item.count) END
+RETURN status
+END GetText;
+
+(** The number at `path` exactly as it was written, such as 1.10 or an integer of 30 digits. Also true, false and null, and a string as
+    `GetText` gives it. WrongType for an array or an object; `Format` writes those. `value` changes only on Ok. *)
+PROCEDURE GetSource*(v: Value; path: STRING; VAR value: STRING): INTEGER;
+VAR item: Value; status: INTEGER;
+BEGIN
+  status := Get(v, path, item);
+  IF status = Ok THEN
+    IF IsContainer(item.kind) THEN status := WrongType
+    ELSIF item.kind = Null THEN value := "null"
+    ELSIF item.kind = Boolean THEN value := Strings.FromBool(item.count = 1)
+    ELSE value := Decoded(item.text, item.first, item.count) END
+  END
+RETURN status
+END GetSource;
+
+(* ---- With a default: for every status but Ok ---- *)
+
+(** The integer at `path`, or `default` for every status but Ok: also if the value has another kind, is not whole, or is too large. *)
+PROCEDURE IntOr*(v: Value; path: STRING; default: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN IF GetInt(v, path, value) # Ok THEN value := default END
+RETURN value
+END IntOr;
+
+(** The number at `path` as a REAL, or `default` for every status but Ok. *)
+PROCEDURE RealOr*(v: Value; path: STRING; default: REAL): REAL;
+VAR value: REAL;
+BEGIN IF GetReal(v, path, value) # Ok THEN value := default END
+RETURN value
+END RealOr;
+
+(** The boolean at `path`, or `default` for every status but Ok. *)
+PROCEDURE BoolOr*(v: Value; path: STRING; default: BOOLEAN): BOOLEAN;
+VAR value: BOOLEAN;
+BEGIN IF GetBool(v, path, value) # Ok THEN value := default END
+RETURN value
+END BoolOr;
+
+(** The string at `path`, or `default` for every status but Ok. *)
+PROCEDURE TextOr*(v: Value; path, default: STRING): STRING;
+VAR value: STRING;
+BEGIN IF GetText(v, path, value) # Ok THEN value := default END
+RETURN value
+END TextOr;
+END JSON.Document.

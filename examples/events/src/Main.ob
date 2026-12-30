@@ -1,0 +1,45 @@
+MODULE Main;
+(* Find the port in an object that comes in pieces, and write an object with the next port. Nothing here needs a heap. *)
+IMPORT JSON, Bytes;
+
+(* Stands for a socket or a file: the next bytes of the text, 7 at most. FALSE if these are the last. *)
+PROCEDURE Receive(text: ARRAY OF CHAR; VAR at: INTEGER; VAR data: ARRAY OF BYTE; VAR part: Bytes.Range): BOOLEAN;
+BEGIN
+  part.start := 0; part.count := 0;
+  WHILE (part.count < 7) & (at < LEN(text)) & (text[at] # 0X) DO data[part.count] := ORD(text[at]); INC(part.count); INC(at) END
+RETURN (at < LEN(text)) & (text[at] # 0X)
+END Receive;
+
+(* Ok, or why there is no port. If the key is there twice, the last one counts. *)
+PROCEDURE FindPort(text: ARRAY OF CHAR; VAR port: INTEGER): INTEGER;
+VAR r: JSON.Reader; limits: JSON.Limits; e: JSON.Event; part: Bytes.Range; data: ARRAY 16 OF BYTE; scratch: ARRAY 100 OF BYTE;
+  status, found, at: INTEGER; more, mine: BOOLEAN;
+BEGIN
+  JSON.Defaults(limits); ASSERT(JSON.Reset(r, limits)); found := JSON.WrongType; mine := FALSE;
+  at := 0; more := Receive(text, at, data, part);
+  REPEAT
+    status := JSON.Next(r, scratch, data, part, ~more, e);
+    IF status = JSON.NeedMore THEN more := Receive(text, at, data, part)
+    ELSIF (status = JSON.Ready) & (e.depth = 1) THEN              (* directly in the outer object *)
+      IF mine THEN found := JSON.AsInt(e, scratch, port) END;
+      mine := (e.kind = JSON.Key) & JSON.IsText(e, scratch, "port"::bytes)
+    END
+  UNTIL (status # JSON.Ready) & (status # JSON.NeedMore);
+  IF status = JSON.End THEN status := found END                   (* the whole text was JSON *)
+RETURN status
+END FindPort;
+
+PROCEDURE main(): INTEGER;
+VAR text: ARRAY 64 OF CHAR; w: JSON.Writer; out: ARRAY 64 OF BYTE; whole: Bytes.Range; port, used, status: INTEGER;
+BEGIN
+  text := "{\"host\": \"localhost\", \"port\": 9000, \"old\": {\"port\": 80}}"; status := FindPort(text, port);
+  used := 0; whole.start := 0; whole.count := 4;
+  IF status = JSON.Ok THEN status := JSON.BeginMap(w, out, used) END;
+  IF status = JSON.Ok THEN status := JSON.WriteKey(w, out, used, "port"::bytes, whole) END;
+  IF status = JSON.Ok THEN status := JSON.WriteInt(w, out, used, port + 1) END;
+  IF status = JSON.Ok THEN status := JSON.EndMap(w, out, used) END;
+  IF status = JSON.Ok THEN status := JSON.Finish(w) END;          (* the first used bytes of out are {"port":9001} *)
+  IF status = JSON.Ok THEN ASSERT((used = 13) & (out[11] = ORD("1"))) END
+RETURN status
+END main;
+END Main.

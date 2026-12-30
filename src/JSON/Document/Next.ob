@@ -1,0 +1,92 @@
+MODULE JSON.Document;
+(* One value after the other in some bytes. Where a value ends is found first, and then this part is read like a document of its own. So
+   reading them all takes no longer than reading each. *)
+
+PROCEDURE MarkAt(data: BYTES; at: INTEGER): BOOLEAN;
+RETURN (at + 2 < LEN(data)) & (data[at] = 0EFH) & (data[at + 1] = 0BBH) & (data[at + 2] = 0BFH)   (* LIMITS.md#fixed-by-the-standard *)
+END MarkAt;
+
+PROCEDURE AfterBlanks(data: BYTES; at: INTEGER): INTEGER;
+BEGIN WHILE (at < LEN(data)) & IsBlank(data[at]) DO INC(at) END
+RETURN at
+END AfterBlanks;
+
+(* Where the array, the object or the string at from ends, or -1 if not before stop. This only counts brackets: whether they fit is seen
+   when the part is read. A character that no string can hold ends it too, because everything after it would be misunderstood. *)
+PROCEDURE EndOfNested(data: BYTES; from, stop: INTEGER): INTEGER;
+VAR i, b, level: INTEGER; inside, done: BOOLEAN;
+BEGIN
+  i := from; level := 0; inside := FALSE; done := FALSE;
+  WHILE ~done & (i < stop) DO
+    b := data[i]; INC(i);
+    IF inside THEN IF b = 34 THEN inside := FALSE; done := level = 0 ELSIF b = 92 THEN INC(i) ELSIF b < 32 THEN done := TRUE END
+    ELSIF b = 34 THEN inside := TRUE
+    ELSIF (b = ORD("[")) OR (b = ORD("{")) THEN INC(level)
+    ELSIF (b = ORD("]")) OR (b = ORD("}")) THEN DEC(level); done := level = 0 END
+  END;
+  IF ~done THEN i := -1 END
+RETURN i
+END EndOfNested;
+
+(* The error of a part is about the whole: the part begins at from. *)
+PROCEDURE Shift(VAR err: Error; data: BYTES; from: INTEGER);
+VAR i, b, line, column: INTEGER;
+BEGIN
+  line := 1; column := 1; i := 0; IF MarkAt(data, 0) THEN i := 3 END;   (* LIMITS.md#fixed-by-the-standard *)
+  WHILE i < from DO b := data[i]; INC(i); IF b = 10 THEN INC(line); column := 1 ELSIF (b < 128) OR (b >= 192) THEN INC(column) END END;
+  IF err.offset >= 0 THEN INC(err.offset, from) END;
+  IF err.line = 1 THEN INC(err.column, column - 1) END; IF err.line > 0 THEN INC(err.line, line - 1) END;
+  IF err.firstLine = 1 THEN INC(err.firstColumn, column - 1) END; IF err.firstLine > 0 THEN INC(err.firstLine, line - 1) END
+END Shift;
+
+(** Read as `ParseNext` does, but with your own limits. They hold for each value, not for all together. InvalidRange if one of them is
+    below 1. As there, err.cut with Ok says that the value is a number, true, false or null at the very end of `data`. It begins at
+    err.offset, and more input could change it. *)
+PROCEDURE ParseNextWithin*(data: BYTES; limits: Limits; VAR at: INTEGER; VAR doc: Value; VAR err: Error): INTEGER;
+VAR from, end, stop, size: INTEGER; fits, open: BOOLEAN;
+BEGIN
+  size := LEN(data);
+  IF (at < 0) OR (at > size) OR (limits.bytes < 1) OR (limits.depth < 1) OR (limits.entries < 1) THEN Refuse(err, InvalidRange, NoReason)
+  ELSE
+    from := at; IF (at = 0) & MarkAt(data, 0) THEN from := 3 END; from := AfterBlanks(data, from);   (* LIMITS.md#fixed-by-the-standard *)
+    stop := size; IF size - from > limits.bytes THEN stop := from + limits.bytes END; end := from; open := FALSE; Refuse(err, Ok, NoReason);
+    IF from = size THEN Blame(err, Syntax, Nothing, 0, 1, 1); err.cut := TRUE
+    ELSIF (at = 0) & (data[0] = 0EFH) & ((size = 1) OR (size = 2) & (data[1] = 0BBH)) THEN                (* the start of a mark *)   (* LIMITS.md#fixed-by-the-standard *)
+      Blame(err, Syntax, CutShort, 0, 1, 1); err.cut := TRUE
+    ELSIF MarkAt(data, from) THEN Blame(err, Syntax, Mark, 0, 1, 1)
+    ELSE
+      IF (data[from] = 34) OR (data[from] = ORD("[")) OR (data[from] = ORD("{")) THEN
+        end := EndOfNested(data, from, stop); fits := (end >= 0) OR (stop = size); IF end < 0 THEN end := stop END
+      ELSE
+        WHILE (end < stop) & ~IsBlank(data[end]) DO INC(end) END; fits := (end = size) OR IsBlank(data[end]);
+        open := end = size;                                        (* true may be the start of truefalse, which is wrong *)
+        IF end < size THEN INC(end) END                            (* the blank shows that the word or the number is not cut *)
+      END;
+      IF fits THEN Read(Slice(data, from, end - from), limits, FALSE, doc, err) ELSE Blame(err, TooLarge, LongValue, 0, 1, 1) END
+    END;
+    IF err.code = Ok THEN at := AfterBlanks(data, end); IF open THEN err.cut := TRUE; err.offset := from END ELSE Shift(err, data, from) END
+  END
+RETURN err.code
+END ParseNextWithin;
+
+(** Read the value that begins at `data[at]`, and set `at` to where the next one begins: for values one after the other, such as JSON Lines.
+    Blanks and line ends may stand before and after each, and one must stand after a number, true, false and null. Begin with `at` = 0, and
+    call it while `at` is less than LEN(data). The limits of `Defaults` hold for each value.
+
+    `at` and `doc` change only on Ok. `err` is always set, and its places count from the start of `data`. `Line` and `Column` count from
+    the start of this value.
+
+    err.cut says that more input could change the answer. That matters only if `data` is a part of what comes:
+    - With Syntax the value goes on after `data`. If err.offset = LEN(data) there is no value at all, only blanks: then all is well if no more
+      comes.
+    - With Ok the value is a number, true, false or null, and its last byte is the last of `data`. Nobody can see yet if it ends there: 12
+      may be the start of 1234, and true that of truefalse, which is wrong. err.offset is where it begins. If more can come, forget this
+      value and read it again from there. If not, it is whole.
+    Otherwise err.cut is FALSE, and err.offset is -1 with Ok: a string, an array or an object shows its end itself, and so does a blank after a
+    number or a word. *)
+PROCEDURE ParseNext*(data: BYTES; VAR at: INTEGER; VAR doc: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ParseNextWithin(data, limits, at, doc, err)
+END ParseNext;
+END JSON.Document.

@@ -1,0 +1,297 @@
+(*! Do you have a whole JSON text, and want values out of it or a text from your values? Then you need this one. Take JSON if the text
+    comes in pieces or the program has no heap, and JSON.Sequence for a file of many values. *)
+(** A JSON document as one value: read it by path, walk through it, change it, build it.
+
+    `Parse` takes a text and `LoadFile` a file. `GetInt(doc, "users[0].age", age)` and its sisters read by path, and `Next` walks through
+    an array or an object. `SetInt` and `Remove` change a document, and a `Builder` makes a new one. `Format` and `SaveFile` write it.
+    Nothing has to be closed. It needs a heap.
+
+    Every call that gives a status gives Ok, which is 0, or another of the constants here. `Describe` and `Explain` put it in words. *)
+MODULE JSON.Document;
+(* Built on the event reader of JSON, which does not import it. *)
+IMPORT J := JSON, Strings := Text;
+
+CONST
+  (* What module JSON has too has its name and number from there. The numbers are those of the other libraries with documents. *)
+  (** It worked. *)
+  Ok* = J.Ok;
+  (** There is no value at that path. *)
+  Missing* = 1;
+  (** There is a value at that path, but of another kind. *)
+  WrongType* = J.WrongType;
+  (** The path is not written correctly. `Get` says how a path is written. *)
+  InvalidPath* = 3;
+  (** The text is not JSON. *)
+  Syntax* = J.Syntax;
+  (** An object has the same key twice, perhaps written in two ways. *)
+  Duplicate* = 5;
+  (** The input is not UTF-8. *)
+  InvalidUTF8* = J.InvalidUTF8;
+  (** The variable cannot hold the number. *)
+  Overflow* = J.Overflow;
+  (** The input is over one of the Limits. *)
+  TooLarge* = J.TooLarge;
+  (** A limit is below 1. *)
+  InvalidRange* = J.InvalidRange;
+  (** There is not enough memory. *)
+  NoSpace* = J.NoSpace;
+  (** There is no such file. *)
+  FileMissing* = 11;
+  (** The file cannot be read. *)
+  CannotRead* = 12;
+  (** The calls do not fit together, such as a value in an object without a key, or nothing was read into a Value. *)
+  InvalidState* = J.InvalidState;
+  (** NaN and infinity, which JSON cannot write. *)
+  InvalidValue* = J.InvalidValue;
+  (** The file cannot be written. The old one, if there was one, is as it was. *)
+  CannotWrite* = 17;
+
+  (** The kind of a Value that nothing was read into. *)
+  None* = 0;
+  (** The kind of an object. *)
+  Map* = J.Map;
+  (** The kind of an array. *)
+  Array* = J.Array;
+  (** The kind of a string. *)
+  String* = J.String;
+  (** The kind of a number without a point or an exponent, of any size. JSON itself knows only one kind of number, and many programs write
+      1.0 for 1. So ask this only to show a number, and otherwise `GetInt` or `GetReal`: both take both kinds. *)
+  Integer* = J.Integer;
+  (** The kind of every other number. *)
+  Float* = J.Float;
+  (** The kind of true and false. *)
+  Boolean* = J.Boolean;
+  (** The kind of null. *)
+  Null* = J.Null;
+
+  (* What is wrong, for Explain. *)
+  NoReason = 0; Nothing = 1; Mark = 2; WantValue = 3; WantKey = 4; WantColon = 5; WantComma = 6; WantBrace = 7;
+  WantEnd = 8; LastComma = 9; LastKey = 10; SingleQuote = 11; Comment = 12; NotFinite = 13; WantWord = 14;
+  LeadingZero = 15; WantDigit = 16; BadNumber = 17; PlusSign = 18; Control = 19; BadEscape = 20; BadHex = 21;
+  HalfPair = 22; OpenString = 23; OpenArray = 24; OpenObject = 25; CutShort = 26; Twice = 27; ManyBytes = 28;
+  ManyEntries = 29; TooDeep = 30; ReadDenied = 32; WriteDenied = 33; IsDirectory = 34; BadName = 35;
+  NoFolder = 36; DiskFull = 37; LongValue = 38;
+  WantsKey = 40; IsWhole = 41; KeyAlone = 42; NoMap = 43; NoOpenMap = 44; NoOpenArray = 45; IsNone = 46; IsEmpty = 47;
+  StillOpen = 48; NoNumber = 49;
+
+  (* A document is its nodes and the UTF-8 of all keys, strings and numbers. A
+     node is one byte for the kind and then Fields places of width bytes, the
+     lowest first. The children of a node follow each other in the order of the
+     text, and stand before it: the last node is the whole document. *)
+  Fields = 8;   (* LIMITS.md#fixed-by-the-standard *)
+  ParentAt = 0;                  (* The node itself for the whole document. *)
+  LineAt = 1; ColumnAt = 2;
+  KeyAt = 3; KeySize = 4;        (* A part of the text. *)
+  FirstAt = 5;                   (* The first child, or the start of the text. *)
+  CountAt = 6;                   (* Children, bytes of text, or 1 for true. *)
+  OrderAt = 7;                   (* In child i of an object: which child has the i-th key in the order of their bytes. *)
+
+TYPE
+  (** A document, or any value in it: both are read in the same way. It is a plain value: a copy is independent, stays valid for as
+      long as you keep it, and nothing has to be closed. It keeps its whole document in memory. *)
+  Value* = RECORD
+    nodes, text: BYTES;
+    width: INTEGER;              (* Of a place in the nodes, 4 or 8. *)
+    at, kind, first, count: INTEGER      (* The node, and what it says. *)
+  END;
+
+  (** What a document may cost. Start from `Defaults`: in a new Limits the numbers are 0, and that is InvalidRange.
+
+      `bytes`: the size of the input. From 2147483648 on, every document takes more memory.
+      `depth`: how many arrays and objects may be inside each other.
+      `entries`: how many values of every kind there may be, arrays and objects too.
+      `duplicates`: accept a key that an object has twice. All are kept, and a path finds the last one, as in most other readers. Not all:
+      some take the first, so with input from strangers two programs can see two different things in it.
+
+      No number has a highest value. If you raise them, you take over what they protect: a small hostile text can take much memory. *)
+  Limits* = RECORD
+    bytes*, depth*, entries*: INTEGER;
+    duplicates*: BOOLEAN
+  END;
+
+  (** What went wrong, and where. `Explain` makes a sentence of it.
+
+      `code`: the same status as the call gave.
+      `name`: the name of a file, empty for other input.
+      `line`, `column`: where in the input, from 1, and columns in characters. 0 if it is about no place.
+      `offset`: the same place in bytes of UTF-8 from 0, or -1.
+      `key`: for Duplicate, the path that is there twice.
+      `firstLine`, `firstColumn`: for Duplicate, where the key was before. Otherwise 0.
+      `call`: for a mistake with a Builder, which of your calls it was, from 1. Otherwise 0.
+      `path`: for a mistake with a Builder, the array or object where it was. Empty for Duplicate, which has `key`.
+      `cut`: the input ends in the middle of the value. If more can still come, wait for it and read again. With Ok only after `ParseNext`: the
+      value is a number, true, false or null at the very end, and more input could change it. *)
+  Error* = RECORD
+    code*: INTEGER;
+    name*: STRING;
+    line*, column*: INTEGER;
+    offset*: INTEGER;
+    key*: STRING;
+    firstLine*, firstColumn*: INTEGER;
+    call*: INTEGER;
+    path*: STRING;
+    cut*: BOOLEAN;
+    reason: INTEGER
+  END;
+
+(* ---- Errors ---- *)
+
+(** A status in a few words, for a message: "there is no value at that path". *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "no error"
+  | Missing: s := "there is no value at that path"
+  | WrongType: s := "the value has another type"
+  | InvalidPath: s := "the path is not written correctly"
+  | Syntax: s := "this is not JSON"
+  | Duplicate: s := "a key is defined twice"
+  | InvalidUTF8: s := "this is not UTF-8"
+  | Overflow: s := "the number is out of range"
+  | TooLarge: s := "the document is larger than the limits"
+  | InvalidRange: s := "the limits are out of range"
+  | NoSpace: s := "there is not enough memory"
+  | FileMissing: s := "the file does not exist"
+  | CannotRead: s := "the file cannot be read"
+  | InvalidState: s := "the calls do not fit together"
+  | InvalidValue: s := "NaN and infinity cannot be written as JSON"
+  | CannotWrite: s := "the file cannot be written"
+  ELSE s := "unknown status" END
+RETURN s
+END Describe;
+
+(* Characters that could break or disguise a line of a log. *)
+PROCEDURE IsUnsafe(c: INTEGER): BOOLEAN;
+RETURN (c < 32) OR (c >= 127) & (c < 160) OR (c = 61CH) OR (c >= 200EH) & (c <= 200FH) OR (c >= 2028H) & (c <= 202EH) OR
+       (c >= 2066H) & (c <= 2069H) OR (c = 0FEFFH)
+END IsUnsafe;
+
+(* Not longer than a message should be. *)
+PROCEDURE Short(s: STRING): STRING;
+CONST Long = 200;   (* LIMITS.md#length-of-a-name *)
+BEGIN IF LEN(s) > Long THEN ASSERT(Strings.Substr(s, 0, Long, s)); s := s + "..." END
+RETURN s
+END Short;
+
+PROCEDURE Reason(err: Error): STRING;
+VAR s: STRING;
+BEGIN
+  CASE err.reason OF
+    Nothing: s := "expected a value, but there is nothing here"
+  | Mark: s := "a byte order mark belongs only at the very start"
+  | WantValue: s := "expected a value: a string in double quotes, a number, true, false, null, [ or {"
+  | WantKey: s := "expected a key in double quotes"
+  | WantColon: s := "expected : after the key"
+  | WantComma: s := "expected a comma or ] after the value"
+  | WantBrace: s := "expected a comma or } after the value"
+  | WantEnd: s := "expected nothing more after the value"
+  | LastComma: s := "expected another value after the comma"
+  | LastKey: s := "expected another key after the comma"
+  | SingleQuote: s := "expected double quotes, not single ones"
+  | Comment: s := "comments are not allowed in JSON"
+  | NotFinite: s := "NaN and infinity are not allowed in JSON"
+  | WantWord: s := "expected true, false or null, or double quotes around a string"
+  | LeadingZero: s := "expected a number without a leading zero"
+  | WantDigit: s := "expected a digit here"
+  | BadNumber: s := "expected a decimal number such as 12, -0.5 or 1e6"
+  | PlusSign: s := "expected a number without a + in front"
+  | Control: s := "expected an escape such as \\n: line ends, tabs and control characters cannot stand in a string"
+  | BadEscape: s := "expected one of \\\" \\\\ \\/ \\b \\f \\n \\r \\t \\uXXXX"
+  | BadHex: s := "expected four hexadecimal digits after \\u"
+  | HalfPair: s := "expected both halves of a surrogate pair, such as \\ud83d\\ude00"
+  | OpenString: s := "expected closing quotes for the string that starts here"
+  | OpenArray: s := "expected a closing ] for the array that starts here"
+  | OpenObject: s := "expected a closing } for the object that starts here"
+  | CutShort: s := "expected the rest of the value that starts here"
+  | Twice:
+    s := "the key " + Short(err.key);
+    IF err.firstLine > 0 THEN s := s + " is already defined on line " + Strings.FromInt(err.firstLine) ELSE s := s + " is there twice" END
+  | ManyBytes: s := "the input is larger than the limit"
+  | LongValue: s := "this value is longer than the limit"
+  | ManyEntries: s := "there are more values than the limit"
+  | TooDeep: s := "this is nested deeper than the limit"
+  | ReadDenied: s := "no permission to read the file"
+  | WriteDenied: s := "no permission to write the file"
+  | IsDirectory: s := "this is a directory, not a file"
+  | BadName: s := "this is not a valid file name"
+  | NoFolder: s := "the folder does not exist"
+  | DiskFull: s := "there is no space left for the file"
+  | WantsKey: s := "a value in an object needs a key before it"
+  | IsWhole: s := "the document is already complete"
+  | KeyAlone: s := "the key before this has no value"
+  | NoMap: s := "a key belongs only in an object"
+  | NoOpenMap: s := "there is no object to end here"
+  | NoOpenArray: s := "there is no array to end here"
+  | IsNone: s := "nothing was read into this value"
+  | IsEmpty: s := "nothing was added"
+  | StillOpen: s := "an array or an object is not ended"
+  | NoNumber: s := "this is not a number of JSON"
+  ELSE s := Describe(err.code) END
+RETURN s
+END Reason;
+
+(** The error as one sentence, with its place: "line 2, column 5: expected : after the key". It can hold keys of the document, but never
+    a value. Control characters in it are escaped, or a ? in the name of a file, so it can go into a log. *)
+PROCEDURE Explain*(err: Error): STRING;
+VAR s: STRING; i: INTEGER;
+
+  PROCEDURE Add(VAR s: STRING; part: STRING);
+  BEGIN IF LEN(s) > 0 THEN s := s + ", " END; s := s + part
+  END Add;
+
+BEGIN
+  FOR i := 0 TO LEN(err.name) - 1 DO
+    IF IsUnsafe(ORD(err.name[i])) THEN s := s + "?" ELSE s := s + STR(err.name[i]) END
+  END;
+  IF err.line > 0 THEN Add(s, "line " + Strings.FromInt(err.line) + ", column " + Strings.FromInt(err.column))
+  ELSIF err.call > 0 THEN Add(s, "call " + Strings.FromInt(err.call)) END;
+  IF err.path # "" THEN Add(s, "in " + Short(err.path)) END;
+  IF LEN(s) > 0 THEN s := s + ": " END
+RETURN s + Reason(err)
+END Explain;
+
+PROCEDURE Refuse(VAR err: Error; code, reason: INTEGER);
+VAR blank: Error;
+BEGIN blank.code := code; blank.reason := reason; blank.offset := -1; err := blank
+END Refuse;
+
+(* ---- Parsing ---- *)
+
+(** Set the limits that `Parse` uses: 16777216 bytes, a depth of 100, 2000000 entries, and no key twice. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.bytes := 16777216; limits.depth := 100; limits.entries := 2000000; limits.duplicates := FALSE   (* LIMITS.md#defaults *)
+END Defaults;
+
+(** Read the bytes of a JSON text as `Parse` does, but with your own limits. InvalidRange if one of them is below 1.
+    `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE ParseBytesWithin*(data: BYTES; limits: Limits; VAR doc: Value; VAR err: Error): INTEGER;
+BEGIN
+  IF (limits.bytes < 1) OR (limits.depth < 1) OR (limits.entries < 1) THEN Refuse(err, InvalidRange, NoReason)
+  ELSIF LEN(data) > limits.bytes THEN Refuse(err, TooLarge, ManyBytes)
+  ELSE Read(data, limits, FALSE, doc, err) END
+RETURN err.code
+END ParseBytesWithin;
+
+(** Read a JSON text from bytes of UTF-8, for example from a network. Otherwise as `Parse`. InvalidUTF8 if they are none.
+    `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE ParseBytes*(data: BYTES; VAR doc: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ParseBytesWithin(data, limits, doc, err)
+END ParseBytes;
+
+(** Read a text as `Parse` does, but with your own limits. InvalidRange if one of them is below 1. `limits.bytes` counts the UTF-8 of
+    the text. `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE ParseWithin*(text: STRING; limits: Limits; VAR doc: Value; VAR err: Error): INTEGER;
+RETURN ParseBytesWithin(Encoded(text), limits, doc, err)
+END ParseWithin;
+
+(** Read a JSON text with the limits of `Defaults`. Exactly one value, of any kind, as RFC 8259 has it: no comments, no comma after the
+    last value, nothing after the end. Also refused is what the RFC leaves open and what readers do not agree on: a key that is there
+    twice, and half of a surrogate pair. A byte order mark at the very start is skipped.
+    `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE Parse*(text: STRING; VAR doc: Value; VAR err: Error): INTEGER;
+RETURN ParseBytes(Encoded(text), doc, err)
+END Parse;
+END JSON.Document.

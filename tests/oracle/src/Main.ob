@@ -1,0 +1,1396 @@
+(* Stored answers. Do not edit them to make a test pass.
+   What an independent reader says about seeded documents: every key, value and place in
+   order and what is written again, or where the document is wrong. Then what
+   documents are after changes. In two things this library decides otherwise, and
+   the answers are its own: a byte order mark at the start is skipped, and a
+   number that a REAL would lose, such as 1e-400, is refused. With the path of a file of cases as its
+   argument it prints what JSON.Document says about those. *)
+MODULE Main;
+IMPORT JSON := JSON.Document, Console := IO.Console, Files := IO.Files, IO, Managed := Bytes.Managed, Process, SYSTEM, Text;
+
+VAR wrong: INTEGER;
+
+(* Everything in v on one line, with its line and column. Each value is read by
+   its path in doc too. *)
+PROCEDURE Shown(doc, v: JSON.Value): STRING;
+VAR s, text, source: STRING; item, again: JSON.Value; i, n, status: INTEGER; x: REAL; truth: BOOLEAN;
+BEGIN
+  ASSERT(JSON.Get(doc, JSON.Path(v), again) = JSON.Ok);
+  ASSERT((JSON.Path(again) = JSON.Path(v)) & (JSON.Kind(again) = JSON.Kind(v)) & (JSON.Line(again) = JSON.Line(v)));
+  ASSERT(JSON.GetSource(v, "", source) = ORD(JSON.Kind(v) <= JSON.Array) * JSON.WrongType);
+  CASE JSON.Kind(v) OF
+    JSON.Map, JSON.Array:
+      i := 0;
+      WHILE JSON.Next(v, i, item) DO
+        IF i > 1 THEN s := s + "," END;
+        IF JSON.Kind(v) = JSON.Map THEN s := s + (JSON.Quote(JSON.Key(item)) + ":") ELSE ASSERT(JSON.Key(item) = "") END;
+        s := s + Shown(doc, item)
+      END;
+      ASSERT(i = JSON.Count(v));
+      IF JSON.Kind(v) = JSON.Map THEN s := "{" + s + "}" ELSE s := "[" + s + "]" END
+  | JSON.String: ASSERT((JSON.GetText(v, "", text) = JSON.Ok) & (text = source)); s := "s" + JSON.Quote(text)
+  | JSON.Boolean: ASSERT((JSON.GetBool(v, "", truth) = JSON.Ok) & (Text.FromBool(truth) = source)); s := source
+  | JSON.Null: s := source
+  | JSON.Integer, JSON.Float:
+      IF JSON.Kind(v) = JSON.Float THEN
+        s := "f" + source; status := JSON.GetInt(v, "", n); ASSERT((status = JSON.Ok) OR (status = JSON.WrongType) OR (status = JSON.Overflow));
+        IF status = JSON.Ok THEN ASSERT((JSON.GetReal(v, "", x) = JSON.Ok) & (x = FLT(n))) END
+      ELSIF JSON.GetInt(v, "", n) = JSON.Ok THEN s := "i" + (source + "=" + Text.FromInt(n))
+      ELSE ASSERT(JSON.GetInt(v, "", n) = JSON.Overflow); s := "i" + source + "!" END;
+      IF JSON.GetReal(v, "", x) = JSON.Ok THEN s := s + ("=" + Text.FromUIntBase(SYSTEM.VAL(UINT64, x), 16))
+      ELSE ASSERT(JSON.GetReal(v, "", x) = JSON.Overflow); s := s + "!" END
+  END
+RETURN Text.FromInt(JSON.Line(v)) + "." + Text.FromInt(JSON.Column(v)) + s
+END Shown;
+
+PROCEDURE Result(status: INTEGER; doc: JSON.Value; err: JSON.Error): STRING;
+VAR s, whole, lines: STRING; again: JSON.Value; none: JSON.Error;
+BEGIN
+  IF status = JSON.Ok THEN
+    whole := JSON.Format(doc); lines := JSON.FormatIndented(doc, 2);
+    ASSERT((JSON.Parse(whole, again, none) = JSON.Ok) & (JSON.Format(again) = whole));
+    ASSERT((JSON.Parse(lines, again, none) = JSON.Ok) & (JSON.Format(again) = whole));
+    ASSERT(Text.Replace(lines, "\n", "\u{1}", lines));
+    s := Shown(doc, doc) + "\t" + whole + "\t" + lines
+  ELSE
+    ASSERT((err.code = status) & (JSON.Kind(doc) = JSON.None) & (JSON.Explain(err) # JSON.Describe(JSON.Ok)));
+    s := "wrong " + Text.FromInt(status) + " at " + Text.FromInt(err.offset) + ", " +
+         Text.FromInt(err.line) + "." + Text.FromInt(err.column);
+    IF status = JSON.Duplicate THEN s := s + " " + err.key + " " + Text.FromInt(err.firstLine) + "." + Text.FromInt(err.firstColumn) END
+  END
+RETURN s
+END Result;
+
+(* {"doc": ..., "do": [[path, new value], [path], ...]} gives the status and
+   the document after each change. A path alone removes. *)
+PROCEDURE Changed(all: JSON.Value): STRING;
+VAR doc, before, steps, step, new: JSON.Value; i, n, status: INTEGER; s, path, was, text: STRING; truth: BOOLEAN; x: REAL;
+BEGIN
+  ASSERT(JSON.Get(all, "doc", doc) = JSON.Ok); ASSERT(JSON.Get(all, "do", steps) = JSON.Ok); i := 0;
+  WHILE JSON.Next(steps, i, step) DO
+    ASSERT(JSON.GetText(step, "[0]", path) = JSON.Ok); before := doc; was := JSON.Format(doc);
+    IF JSON.Get(step, "[1]", new) # JSON.Ok THEN status := JSON.Remove(doc, path)
+    ELSE
+      status := JSON.Set(doc, path, new);
+      IF status = JSON.Ok THEN ASSERT((JSON.Get(doc, path, step) = JSON.Ok) & (JSON.Format(step) = JSON.Format(new))) END;
+      IF JSON.GetText(new, "", text) = JSON.Ok THEN ASSERT(JSON.SetText(doc, path, text) = status)
+      ELSIF JSON.GetBool(new, "", truth) = JSON.Ok THEN ASSERT(JSON.SetBool(doc, path, truth) = status)
+      ELSIF (JSON.Kind(new) = JSON.Integer) & (JSON.GetInt(new, "", n) = JSON.Ok) THEN ASSERT(JSON.SetInt(doc, path, n) = status)
+      ELSIF JSON.GetReal(new, "", x) = JSON.Ok THEN ASSERT(JSON.SetReal(doc, path, x) = status)
+      ELSIF JSON.Kind(new) = JSON.Null THEN ASSERT(JSON.SetNull(doc, path) = status) END;
+      IF status = JSON.Ok THEN
+        ASSERT((JSON.Get(doc, path, step) = JSON.Ok) & (JSON.Kind(step) # JSON.None));
+        ASSERT((JSON.Line(step) = 0) & (JSON.Column(step) = 0))
+      END
+    END;
+    ASSERT(JSON.Format(before) = was); IF status # JSON.Ok THEN ASSERT(JSON.Format(doc) = was) END;
+    s := s + (Text.FromInt(status) + " " + JSON.Format(doc) + "\t")
+  END
+RETURN s
+END Changed;
+
+PROCEDURE Answer(data: BYTES): STRING;
+VAR doc: JSON.Value; err: JSON.Error; s: STRING; status: INTEGER;
+BEGIN
+  status := JSON.ParseBytes(data, doc, err); s := Result(status, doc, err);
+  IF (status = JSON.Ok) & (LEN(data) > 8) & (data[2] = ORD("d")) & (data[3] = ORD("o")) & (data[4] = ORD("c")) THEN s := Changed(doc) END
+RETURN s
+END Answer;
+
+PROCEDURE Case(text, want: STRING);
+VAR got: STRING;
+BEGIN
+  got := Answer(Text.Encode(text));
+  IF got # want THEN ASSERT(Console.ErrorLine(text + "\n want " + want + "\n got  " + got) = 0) END;
+  IF got # want THEN INC(wrong) END
+END Case;
+
+PROCEDURE Cases0;
+BEGIN
+  Case("",
+       "wrong 4 at 0, 1.1");
+  Case(" ",
+       "wrong 4 at 1, 1.2");
+  Case("\u{a}\u{a} ",
+       "wrong 4 at 3, 3.2");
+  Case("[]",
+       "1.1[]\u{9}[]\u{9}[]");
+  Case("{}",
+       "1.1{}\u{9}{}\u{9}{}");
+  Case("0",
+       "1.1i0=0=0\u{9}0\u{9}0");
+  Case("-0",
+       "1.1i-0=0=8000000000000000\u{9}-0\u{9}-0");
+  Case("\"\"",
+       "1.1s\"\"\u{9}\"\"\u{9}\"\"");
+  Case("null",
+       "1.1null\u{9}null\u{9}null");
+  Case(" true ",
+       "1.2true\u{9}true\u{9}true");
+  Case("[[[[]]]]",
+       "1.1[1.2[1.3[1.4[]]]]\u{9}[[[[]]]]\u{9}[\u{1}  [\u{1}    [\u{1}      []\u{1}    ]\u{1}  ]\u{1}]");
+  Case("[{}]",
+       "1.1[1.2{}]\u{9}[{}]\u{9}[\u{1}  {}\u{1}]");
+  Case("{\"a\":{}}",
+       "1.1{a:1.2{}}\u{9}{\"a\":{}}\u{9}{\u{1}  \"a\": {}\u{1}}");
+  Case("[] []",
+       "wrong 4 at 3, 1.4");
+  Case("[1,]",
+       "wrong 4 at 3, 1.4");
+  Case("[,1]",
+       "wrong 4 at 1, 1.2");
+  Case("[1,,2]",
+       "wrong 4 at 3, 1.4");
+  Case("{\"a\":1,}",
+       "wrong 4 at 7, 1.8");
+  Case("{,}",
+       "wrong 4 at 1, 1.2");
+  Case("{\"a\"}",
+       "wrong 4 at 4, 1.5");
+  Case("{\"a\":}",
+       "wrong 4 at 5, 1.6");
+  Case("{\"a\",1}",
+       "wrong 4 at 4, 1.5");
+  Case("{1:2}",
+       "wrong 4 at 1, 1.2");
+  Case("{a:1}",
+       "wrong 4 at 1, 1.2");
+  Case("{'a':1}",
+       "wrong 4 at 1, 1.2");
+  Case("['a']",
+       "wrong 4 at 1, 1.2");
+  Case("[1 2]",
+       "wrong 4 at 3, 1.4");
+  Case("{\"a\":1 \"b\":2}",
+       "wrong 4 at 7, 1.8");
+  Case("[1}",
+       "wrong 4 at 2, 1.3");
+  Case("{\"a\":1]",
+       "wrong 4 at 6, 1.7");
+  Case("]",
+       "wrong 4 at 0, 1.1");
+  Case("}",
+       "wrong 4 at 0, 1.1");
+  Case(":",
+       "wrong 4 at 0, 1.1");
+  Case(",",
+       "wrong 4 at 0, 1.1");
+  Case("[NaN]",
+       "wrong 4 at 1, 1.2");
+  Case("[-Infinity]",
+       "wrong 4 at 2, 1.3");
+  Case("[Infinity]",
+       "wrong 4 at 1, 1.2");
+  Case("[nan]",
+       "wrong 4 at 2, 1.3");
+  Case("[+1]",
+       "wrong 4 at 1, 1.2");
+  Case("[.5]",
+       "wrong 4 at 1, 1.2");
+  Case("[1.]",
+       "wrong 4 at 3, 1.4");
+  Case("[1.e5]",
+       "wrong 4 at 3, 1.4");
+  Case("[1e]",
+       "wrong 4 at 3, 1.4");
+  Case("[1e+]",
+       "wrong 4 at 4, 1.5");
+  Case("[01]",
+       "wrong 4 at 2, 1.3");
+  Case("[-01]",
+       "wrong 4 at 3, 1.4");
+  Case("[-]",
+       "wrong 4 at 2, 1.3");
+  Case("[- 1]",
+       "wrong 4 at 2, 1.3");
+  Case("[0x1]",
+       "wrong 4 at 2, 1.3");
+  Case("[1_0]",
+       "wrong 4 at 2, 1.3")
+END Cases0;
+
+PROCEDURE Cases1;
+BEGIN
+  Case("[1.2.3]",
+       "wrong 4 at 4, 1.5");
+  Case("[True]",
+       "wrong 4 at 1, 1.2");
+  Case("[nul]",
+       "wrong 4 at 4, 1.5");
+  Case("[truee]",
+       "wrong 4 at 5, 1.6");
+  Case("tru",
+       "wrong 4 at 0, 1.1");
+  Case("\"",
+       "wrong 4 at 0, 1.1");
+  Case("\"a",
+       "wrong 4 at 0, 1.1");
+  Case("\"\\",
+       "wrong 4 at 0, 1.1");
+  Case("\"\\u",
+       "wrong 4 at 0, 1.1");
+  Case("\"\\u00",
+       "wrong 4 at 0, 1.1");
+  Case("\"\\ud83d",
+       "wrong 4 at 0, 1.1");
+  Case("\"\\ud83d\\",
+       "wrong 4 at 0, 1.1");
+  Case("\"\\ud83d\\ude0",
+       "wrong 4 at 0, 1.1");
+  Case("[\"\\ud83d\"]",
+       "wrong 4 at 8, 1.9");
+  Case("[\"\\ud83dx\"]",
+       "wrong 4 at 8, 1.9");
+  Case("[\"\\ud83d\\n\"]",
+       "wrong 4 at 9, 1.10");
+  Case("[\"\\ud83d\\u0041\"]",
+       "wrong 4 at 13, 1.14");
+  Case("[\"\\ude00\"]",
+       "wrong 4 at 7, 1.8");
+  Case("[\"\\x\"]",
+       "wrong 4 at 3, 1.4");
+  Case("[\"\\u00g0\"]",
+       "wrong 4 at 6, 1.7");
+  Case("[\"\\U0041\"]",
+       "wrong 4 at 3, 1.4");
+  Case("[\"\u{9}\"]",
+       "wrong 4 at 2, 1.3");
+  Case("[\"\u{a}\"]",
+       "wrong 4 at 2, 1.3");
+  Case("[\"\u{0}\"]",
+       "wrong 4 at 2, 1.3");
+  Case("[\"\u{7f}\"]",
+       "1.1[1.2s\"\\u007f\"]\u{9}[\"\u{7f}\"]\u{9}[\u{1}  \"\u{7f}\"\u{1}]");
+  Case("[\"\\u0000\"]",
+       "1.1[1.2s\"\\u0000\"]\u{9}[\"\\u0000\"]\u{9}[\u{1}  \"\\u0000\"\u{1}]");
+  Case("\u{feff}[]",
+       "1.1[]\u{9}[]\u{9}[]");
+  Case("[\u{feff}]",
+       "wrong 4 at 1, 1.2");
+  Case("[1]\u{feff}",
+       "wrong 4 at 3, 1.4");
+  Case("[1] x",
+       "wrong 4 at 4, 1.5");
+  Case("[1]//",
+       "wrong 4 at 3, 1.4");
+  Case("/**/1",
+       "wrong 4 at 0, 1.1");
+  Case("#",
+       "wrong 4 at 0, 1.1");
+  Case("[\u{a0}]",
+       "wrong 4 at 1, 1.2");
+  Case("[\u{c}]",
+       "wrong 4 at 1, 1.2");
+  Case("[\u{b}]",
+       "wrong 4 at 1, 1.2");
+  Case("1 ",
+       "1.1i1=1=3ff0000000000000\u{9}1\u{9}1");
+  Case("1\u{a}",
+       "1.1i1=1=3ff0000000000000\u{9}1\u{9}1");
+  Case("1x",
+       "wrong 4 at 1, 1.2");
+  Case("-",
+       "wrong 4 at 0, 1.1");
+  Case("\"a\" \"b\"",
+       "wrong 4 at 4, 1.5");
+  Case("[1",
+       "wrong 4 at 0, 1.1");
+  Case("{\"a\":1",
+       "wrong 4 at 0, 1.1");
+  Case("{\"a\":[1,2",
+       "wrong 4 at 5, 1.6");
+  Case("{\"a\":1,\"a\":2}",
+       "wrong 5 at 7, 1.8 a 1.2");
+  Case("{\"a\":1,\"\\u0061\":2}",
+       "wrong 5 at 7, 1.8 a 1.2");
+  Case("{\"a\":1,\"b\":2,\"b\":3,\"a\":4}",
+       "wrong 5 at 13, 1.14 b 1.8");
+  Case("{\"a\":1,\"a\":2",
+       "wrong 5 at 7, 1.8 a 1.2");
+  Case("{\"a\":1,\"a\":x}",
+       "wrong 4 at 11, 1.12");
+  Case("{\"a\":1,\"a\":[}",
+       "wrong 5 at 7, 1.8 a 1.2")
+END Cases1;
+
+PROCEDURE Cases2;
+BEGIN
+  Case("{\"a\":1,\"a\":{\"c\":1,\"c\":2}}",
+       "wrong 5 at 7, 1.8 a 1.2");
+  Case("{\"a\":[{\"b\":1,\u{a}\"b\":2}]}",
+       "wrong 5 at 14, 2.1 a[0].b 1.8");
+  Case("[{\"\":0,\"\":1}]",
+       "wrong 5 at 7, 1.8 [0].\"\" 1.3");
+  Case("{\"\\ud83d\\ude00\":1,\"\u{1f600}\":2}",
+       "wrong 5 at 18, 1.19 \"\u{1f600}\" 1.2");
+  Case("{\"doc\":null,\"do\":[[\"a.b[0].c\",1],[\"a.b[1]\",true],[\"a.b[3]\",0],[\"a.b[0]\"],[\"a.b[0]\"],[\"a.b[0]\"],[\"\",7],[\"a\",1],[\"\"],[\"\"],[\"[0][0]\",[]]]}",
+       "0 {\"a\":{\"b\":[{\"c\":1}]}}\u{9}0 {\"a\":{\"b\":[{\"c\":1},true]}}\u{9}1 {\"a\":{\"b\":[{\"c\":1},true]}}\u{9}0 {\"a\":{\"b\":[true]}}\u{9}0 {\"a\":{\"b\":[]}}\u{9}1 {\"a\":{\"b\":[]}}\u{9}0 7\u{9}2 7\u{9}0 \u{9}1 \u{9}0 [[[]]]\u{9}");
+  Case("{\"doc\":{\"a\":1},\"do\":[[\"\\\"\\\"\",1],[\"\\\"\\\"\",2],[\"\\\"\\\"\"]]}",
+       "0 {\"a\":1,\"\":1}\u{9}0 {\"a\":1,\"\":2}\u{9}0 {\"a\":1}\u{9}");
+  Case("{ \u{d}\u{d}\"-\" : 0.0,\u{a}\"'\"\u{a} :{\"[0]\":\"\"\u{9},\u{a}\u{a}\"a\" :-8.428817440599373e-162\u{9}}",
+       "wrong 4 at 0, 1.1");
+  Case("2.5071083024765114e-251 ",
+       "1.1f2.5071083024765114e-251=be6f9ec9f2e2be9\u{9}2.5071083024765114e-251\u{9}2.5071083024765114e-251");
+  Case("{\"doc\":-3.235185259079723e-167,\"do\":[[\"[3]\"],[\"A\",{\"0\":-1e400,\u{9}\"\\u0041\":\u{9}\u{9}[\u{a} ],\u{d} \"a\"\u{a}:\u{9}\"\\t,\",\u{9}\"b\"\u{d} :[\u{a}\u{d}] \u{d},\"\"\u{a}\u{d}:{\u{a}\u{d}\u{a}\"aa\"\u{9}\u{d}:\"\u{7f}{:/\u{df} \\u001Fa\"}\u{a} }],[\"\\\"a.b\\\".'A'\",1e300],[\"[2][5]\"]]}",
+       "2 -3.235185259079723e-167\u{9}2 -3.235185259079723e-167\u{9}2 -3.235185259079723e-167\u{9}2 -3.235185259079723e-167\u{9}");
+  Case("[\u{d}[] \u{a},[\u{d}\u{9}\"\\u001Fa\"\u{d},  \",\\u0062\"\u{d}",
+       "wrong 4 at 7, 2.2");
+  Case("false",
+       "1.1false\u{9}false\u{9}false");
+  Case("{\"doc\":[[] ,1.0109949197720808e-198,\u{a}\u{a}9223372036854775808 \u{a},null\u{9},[\u{a}]],\"do\":[[\"\\\"\\\\u000a\\\".'id'\"],[\"\",[ \u{d}\"\\/\u{feff}\u{ffff}\" ]],[\"'x y'\"],[\"\\\"\\ud83d\\ude00\\\".'a'..a\"],[\"[1]\"]]}",
+       "2 [[],1.0109949197720808e-198,9223372036854775808,null,[]]\u{9}0 [\"/\u{feff}\u{ffff}\"]\u{9}2 [\"/\u{feff}\u{ffff}\"]\u{9}3 [\"/\u{feff}\u{ffff}\"]\u{9}1 [\"/\u{feff}\u{ffff}\"]\u{9}");
+  Case("\u{d}[{\"\\u00E9\"\u{a}: -9223372036854775808\u{d}\u{d}}\u{d}\u{d},\u{9}[] ,\u{d}\u{a}{\"A\":\u{a}\u{a}\"\u{2028}\u{feff}\\u0000\"} ,\u{9}\u{d}1.7976931348623159e308,[ 100000000000000000000]\u{d}]",
+       "1.2[1.3{\"\u{e9}\":1.4i-9223372036854775808=-9223372036854775808=c3e0000000000000},2.30[],3.1{A:3.2s\"\\u2028\\ufeff\\u0000\"},5.16f1.7976931348623159e308!,5.39[5.41i100000000000000000000!=4415af1d78b58c40]]\u{9}[{\"\u{e9}\":-9223372036854775808},[],{\"A\":\"\u{2028}\u{feff}\\u0000\"},1.7976931348623159e308,[100000000000000000000]]\u{9}[\u{1}  {\u{1}    \"\u{e9}\": -9223372036854775808\u{1}  },\u{1}  [],\u{1}  {\u{1}    \"A\": \"\u{2028}\u{feff}\\u0000\"\u{1}  },\u{1}  1.7976931348623159e308,\u{1}  [\u{1}    100000000000000000000\u{1}  ]\u{1}]");
+  Case("[\u{d}{\u{d}\u{9}}\u{9}\u{a},  [\u{9}\u{a}\u{9}\u{a}\"\u{ffff}\\/\u{10ffff}\\u001F\u{10ffff}\u{1f600}\\u0000b\"\u{9}\u{a},\u{a}\u{d}\"\",\"\\u0009z:\",\"\" ,\u{9}\u{9}false],{\u{a}\u{9}},null,\u{d}[\u{d}null\u{a},\u{d}-1.2990419623306146e-27, 1E+2] \u{d}]\u{9} ",
+       "1.1[1.3{},2.4[4.1s\"\u{ffff}/\u{10ffff}\\u001f\u{10ffff}\u{1f600}\\u0000b\",6.2s\"\",6.5s\"\\u0009z:\",6.16s\"\",6.22false],6.29{},7.4null,7.10[7.12null,8.3f-1.2990419623306146e-27=ba59baece001dedb,8.28f1E+2=4059000000000000]]\u{9}[{},[\"\u{ffff}/\u{10ffff}\\u001f\u{10ffff}\u{1f600}\\u0000b\",\"\",\"\\tz:\",\"\",false],{},null,[null,-1.2990419623306146e-27,1E+2]]\u{9}[\u{1}  {},\u{1}  [\u{1}    \"\u{ffff}/\u{10ffff}\\u001f\u{10ffff}\u{1f600}\\u0000b\",\u{1}    \"\",\u{1}    \"\\tz:\",\u{1}    \"\",\u{1}    false\u{1}  ],\u{1}  {},\u{1}  null,\u{1}  [\u{1}    null,\u{1}    -1.2990419623306146e-27,\u{1}    1E+2\u{1}  ]\u{1}]");
+  Case("{\"doc\":[-1.0565981518736513e-252\u{d}\u{9},false,4.9237978482466426e-238\u{d}\u{a}],\"do\":[[\"'k\\u2028'\"],[\"-\",null],[\"[2].\\\"k\\\\u2028\\\"\"],[\"a\",0.5],[\"\\\"\\u00e9\\\"[1]\"]]}",
+       "2 [-1.0565981518736513e-252,false,4.9237978482466426e-238]\u{9}2 [-1.0565981518736513e-252,false,4.9237978482466426e-238]\u{9}2 [-1.0565981518736513e-252,false,4.9237978482466426e-238]\u{9}2 [-1.0565981518736513e-252,false,4.9237978482466426e-238]\u{9}2 [-1.0565981518736513e-252,false,4.9237978482466426e-238]\u{9}");
+  Case("\u{9}{}\u{9}\u{a}",
+       "1.2{}\u{9}{}\u{9}{}");
+  Case(" { \u{9}\"na\\u006De\" \u{a}:\"\\\\z\"\u{9}\u{9},\u{9}\u{a}\"-\":\u{a} true,\u{d}\"'\"\u{d}\u{a}:{}\u{d}, \u{9}\"ab\"\u{d} :{ \"id\": \"\u{2028}\\u0009\",\"[0\\u005D\"\u{d}\u{d}:\"\u{df}\",\"\\u0061\":\u{a}\"\u{7f}\\u000A\u{2028}/\u{1f600}\\u0000::\" }\u{9},\u{a} \"x y\"\u{d}\u{a}:-0}\u{a}",
+       "1.2{name:1.5s\"\\\\z\",-:3.1true,\"'\":4.8{},ab:5.8{id:5.17s\"\\u2028\\u0009\",\"[0]\":5.33s\"\u{df}\",a:5.50s\"\\u007f\\u000a\\u2028/\u{1f600}\\u0000::\"},\"x y\":7.2i-0=0=8000000000000000}\u{9}{\"name\":\"\\\\z\",\"-\":true,\"'\":{},\"ab\":{\"id\":\"\u{2028}\\t\",\"[0]\":\"\u{df}\",\"a\":\"\u{7f}\\n\u{2028}/\u{1f600}\\u0000::\"},\"x y\":-0}\u{9}{\u{1}  \"name\": \"\\\\z\",\u{1}  \"-\": true,\u{1}  \"'\": {},\u{1}  \"ab\": {\u{1}    \"id\": \"\u{2028}\\t\",\u{1}    \"[0]\": \"\u{df}\",\u{1}    \"a\": \"\u{7f}\\n\u{2028}/\u{1f600}\\u0000::\"\u{1}  },\u{1}  \"x y\": -0\u{1}}");
+  Case(" false",
+       "1.2false\u{9}false\u{9}false");
+  Case("[\u{9}\u{a}false,100000000000000000000 ,[\u{9}-1.194839855461738e-09 ,\"\u{ffff}\\u0000\\u00DF\"\u{a} ,\u{d}\u{d}\"\\t\\t\"\u{d},9.187526473126513e-25\u{a}\u{d},\"\u{1f600} \u{7f}\\u2028a\u{10ffff}\\u2028\\u001f\"],",
+       "wrong 4 at 0, 1.1");
+  Case("\u{a}\u{a}{\"b\":\u{9}\u{d}{\u{a}\u{a}\u{a}\"a\"\u{9}:0e99999999N999,\"\\u0061a\":\"\\u0061\\\"\",\u{d}\u{a}\"c\": \u{d}{}}\u{d}} \u{a}",
+       "wrong 4 at 28, 6.16");
+  Case("{\u{a}\u{d}\u{d}\"aa\"\u{a}\u{d}:\"\\\"\",\u{d}\"id\": \u{d}[\u{d} 0.1\u{9}\u{9},[{\u{d} \"\\\\\":\"\u{feff}\\u0000\\u20acz\u{2028}\\\"\\u0000\u{e9}\" \u{a},\u{9}\"\u{1f600}\":\u{9}\" \u{20ac}\u{10ffff}\"\u{d} ,\u{a}\"nam\\u0065\":\u{9}\"\u{20ac} a\u{10ffff}:\\\"b \"\u{a},\"aa\"\u{a}:\u{d}\u{a}false\u{d},\u{a}\"c\": 1e-2},\u{9}{\"0\"  :\"\\t1\\\"\\\\\\u001f{a\u{10ffff}\" \u{a},\u{9}\u{9}\"\\u0062\" :\" a\"\u{9}}\u{a}\u{a},0.1\u{a} ]\u{d},6.462275977314441e-216] ,\"\u{e9}\" :\u{d}\u{9}[]}",
+       "1.1{aa:2.3s\"\\\"\",id:3.9[3.19f0.1=3fb999999999999a,3.25[3.26{\"\\\\\":3.29s\"\\ufeff\\u0000\u{20ac}z\\u2028\\\"\\u0000\u{e9}\",\"\u{1f600}\":4.3s\" \u{20ac}\u{10ffff}\",name:5.1s\"\u{20ac} a\u{10ffff}:\\\"b \",aa:6.2false,c:9.1f1e-2=3f847ae147ae147b},9.13{0:9.14s\"\\u00091\\\"\\\\\\u001f{a\u{10ffff}\",b:10.4s\" a\"},12.2f0.1=3fb999999999999a],13.5f6.462275977314441e-216=1341d263af24f1fa],\"\u{e9}\":13.30[]}\u{9}{\"aa\":\"\\\"\",\"id\":[0.1,[{\"\\\\\":\"\u{feff}\\u0000\u{20ac}z\u{2028}\\\"\\u0000\u{e9}\",\"\u{1f600}\":\" \u{20ac}\u{10ffff}\",\"name\":\"\u{20ac} a\u{10ffff}:\\\"b \",\"aa\":false,\"c\":1e-2},{\"0\":\"\\t1\\\"\\\\\\u001f{a\u{10ffff}\",\"b\":\" a\"},0.1],6.462275977314441e-216],\"\u{e9}\":[]}\u{9}{\u{1}  \"aa\": \"\\\"\",\u{1}  \"id\": [\u{1}    0.1,\u{1}    [\u{1}      {\u{1}        \"\\\\\": \"\u{feff}\\u0000\u{20ac}z\u{2028}\\\"\\u0000\u{e9}\",\u{1}        \"\u{1f600}\": \" \u{20ac}\u{10ffff}\",\u{1}        \"name\": \"\u{20ac} a\u{10ffff}:\\\"b \",\u{1}        \"aa\": false,\u{1}        \"c\": 1e-2\u{1}      },\u{1}      {\u{1}        \"0\": \"\\t1\\\"\\\\\\u001f{a\u{10ffff}\",\u{1}        \"b\": \" a\"\u{1}      },\u{1}      0.1\u{1}    ],\u{1}    6.462275977314441e-216\u{1}  ],\u{1}  \"\u{e9}\": []\u{1}}");
+  Case("{\"doc\":2.6487832165087932e-176,\"do\":[[\"[1].aa[0]\"],[\"[2].\\\"\\\\\\\"\\\"\",\"x\"]]}",
+       "2 2.6487832165087932e-176\u{9}2 2.6487832165087932e-176\u{9}");
+  Case("{\"doc\":{\"\\n\":{\"'\":[ 3.37747367852697e-174],\u{a}\"id\"\u{a}:\u{9}[ \u{a}null\u{a} , \u{d}\"\u{1f600}\"\u{d}]\u{a}\u{a}},\"name\" :null},\"do\":[[\"name[1]\"]]}",
+       "1 {\"\\n\":{\"'\":[3.37747367852697e-174],\"id\":[null,\"\u{1f600}\"]},\"name\":null}\u{9}");
+  Case("{ \"ab\" \u{d}: false\u{9}}",
+       "1.1{ab:1.3false}\u{9}{\"ab\":false}\u{9}{\u{1}  \"ab\": false\u{1}}");
+  Case("0.1,1\u{9}",
+       "wrong 4 at 3, 1.4");
+  Case("5e-324\u{a} ",
+       "1.1f5e-324=1\u{9}5e-324\u{9}5e-324");
+  Case("{\"doc\":\"\",\"do\":[[\"[0][2][1]\",-0.0],[\"0\"],[\"\\\"\\u00e9\\\".name.\",0.5],[\"'a'\",[ [\u{9}\u{d}\"\",\u{d}-0.0,\"\u{10ffff}\\u007F\"\u{d}\u{9}, \u{9}\"\",\u{9}-9223372036854775809],\u{9}\u{d}[\u{d}\u{a}\"\u{2028}\u{df}\\u0000\", \u{d}\"\u{df},\\/\u{feff}:b\u{2028}\\ufeff\",\"\\t\\u0000\\\"\\/\\u0000\\uFEFF\\\"\\u0031\"]\u{a}\u{d}]],[\"\\\"\\\".\\\"x y\\\".b\",{}]]}",
+       "2 \"\"\u{9}2 \"\"\u{9}3 \"\"\u{9}2 \"\"\u{9}2 \"\"\u{9}");
+  Case(" [\u{9}{\"\\\"\":\"\\n:\\u000A\"},\u{d}{ \u{a}\"[0]\":\u{a}false\u{9}\u{d},\u{d}\u{d}\"\\\\\":\"\\\\\\u003a\" \u{9}} ,-2.9345372680354237e-177\u{9} ]",
+       "1.2[1.4{\"\\\"\":1.5s\"\\u000a:\\u000a\"},1.24{\"[0]\":2.1false,\"\\\\\":3.11s\"\\\\:\"},3.31f-2.9345372680354237e-177=9b47c8743c010144]\u{9}[{\"\\\"\":\"\\n:\\n\"},{\"[0]\":false,\"\\\\\":\"\\\\:\"},-2.9345372680354237e-177]\u{9}[\u{1}  {\u{1}    \"\\\"\": \"\\n:\\n\"\u{1}  },\u{1}  {\u{1}    \"[0]\": false,\u{1}    \"\\\\\": \"\\\\:\"\u{1}  },\u{1}  -2.9345372680354237e-177\u{1}]");
+  Case("{\"doc\":true,\"do\":[[\"0\"]]}",
+       "2 true\u{9}");
+  Case("\u{a}\u{a}[\u{a}\u{a} \"\\\"\"\u{9}-Infinity\"\\\"\",\u{a}-3.590313756898142e-216,\"a \"\u{9},\"\u{20ac}\u{2028}\\u007A\u{10ffff}\\u20AC\\uffff\u{10ffff}\\udbff\\uDFF\"\"\u{9} ]\u{9}",
+       "wrong 4 at 11, 5.7");
+  Case("\"\u{20ac}\u{e9}\"",
+       "1.1s\"\u{20ac}\u{e9}\"\u{9}\"\u{20ac}\u{e9}\"\u{9}\"\u{20ac}\u{e9}\"");
+  Case("{\u{a}\u{9}\"a.\\F0062\":\"\\\\\\u003A\" \u{a},\"\\u0069d\"\u{9}:\"\u{ffff}\u{10ffff}\",\u{9}\u{9}\"0\"\u{a}:\u{a}\"\u{e9} /\"}",
+       "wrong 4 at 7, 2.6");
+  Case("{\"a\":[ 2.e4703282292062327e-324\u{d}\u{9},\"\"]}",
+       "wrong 4 at 9, 1.10");
+  Case("[\u{a}\"\u{df}\"\u{d}\u{a}, {\u{d}\"'\":null }\u{a}\u{d},  \"\",[\u{d}\"\\t\u{df}\" \u{d},{\u{d}\"id\"\u{9} :9007199254740993},\u{d}false ,[false, \u{a}0.0\u{d},\"\u{7f}\\nz\"], \":\\uFFFF\"\u{d}]\u{d},\"\\n\u{7f}\u{feff}\\u002C\\n \\u000A\\u0009\"\u{d}\u{a}]",
+       "1.1[2.1s\"\u{df}\",3.3{\"'\":3.5null},4.5s\"\",4.8[4.10s\"\\u0009\u{df}\",4.18{id:4.20i9007199254740993=9007199254740993=4340000000000000},4.46false,4.53[4.54false,5.1f0.0=0,5.6s\"\\u007f\\u000az\"],5.15s\":\u{ffff}\"],5.28s\"\\u000a\\u007f\\ufeff,\\u000a \\u000a\\u0009\"]\u{9}[\"\u{df}\",{\"'\":null},\"\",[\"\\t\u{df}\",{\"id\":9007199254740993},false,[false,0.0,\"\u{7f}\\nz\"],\":\u{ffff}\"],\"\\n\u{7f}\u{feff},\\n \\n\\t\"]\u{9}[\u{1}  \"\u{df}\",\u{1}  {\u{1}    \"'\": null\u{1}  },\u{1}  \"\",\u{1}  [\u{1}    \"\\t\u{df}\",\u{1}    {\u{1}      \"id\": 9007199254740993\u{1}    },\u{1}    false,\u{1}    [\u{1}      false,\u{1}      0.0,\u{1}      \"\u{7f}\\nz\"\u{1}    ],\u{1}    \":\u{ffff}\"\u{1}  ],\u{1}  \"\\n\u{7f}\u{feff},\\n \\n\\t\"\u{1}]");
+  Case("3.0E0",
+       "1.1f3.0E0=4008000000000000\u{9}3.0E0\u{9}3.0E0");
+  Case("-4.77908\\ud800096270965e-233",
+       "wrong 4 at 8, 1.9");
+  Case("{\"doc\":2.7038977613144568e-92,\"do\":[[\"[3]\",\"x\"]]}",
+       "2 2.7038977613144568e-92\u{9}");
+  Case("{\"id\":[\u{9}\u{a}\"\" \u{d}, null, \"\\\"\u{2028}\\\\\"\u{9}\u{d},\u{9}\"\u{feff}\",false]}\u{d}",
+       "1.1{id:1.2[2.1s\"\",2.7null,2.13s\"\\\"\\u2028\\\\\",2.24s\"\\ufeff\",2.28false]}\u{9}{\"id\":[\"\",null,\"\\\"\u{2028}\\\\\",\"\u{feff}\",false]}\u{9}{\u{1}  \"id\": [\u{1}    \"\",\u{1}    null,\u{1}    \"\\\"\u{2028}\\\\\",\u{1}    \"\u{feff}\",\u{1}    false\u{1}  ]\u{1}}");
+  Case("{\u{9}\"c\\u12,: \"\",\"\\u000A\":\"\u{df}\u{20ac}\"}\u{a}\u{d}",
+       "wrong 4 at 8, 1.9");
+  Case("{\"doc\":false,\"do\":[[\"[0]\",{\"\\\"\":{\u{d}\"k\u{2028}\":\"1\\u00001 \u{7f}\u{10ffff},\u{20ac}\"}\u{a}\u{9},\"id\":{\"A\":false}}],[\"\\\"[0]\\\".\\\"a.b\\\"\"],[\"\",\"\\u007B \"],[\"\\\"a.b\\\".\\\"a.b\\\".\\\"a.b\\\"\",1e300],[\"\",\"x\"]]}",
+       "2 false\u{9}2 false\u{9}0 \"{ \"\u{9}2 \"{ \"\u{9}0 \"x\"\u{9}");
+  Case("nul\u{b} ",
+       "wrong 4 at 3, 1.4");
+  Case("\u{9} {\"\u{1f600}\":\u{d}[\u{d}]\u{a},\"0\":{\"a.b\":{\u{a}\"ab\":\"\"\u{d}},\"b\" :[\u{d}\u{a}\u{9}{\u{9}\"c\":\u{9}\u{a}1.0096399311945736e-42\u{a}\u{a}}]\u{d}\u{d},\"ab\"\u{a}:[\u{d}\u{9}1e-400,true,null\u{d}\u{9},0.1e1,-1 \u{9}]\u{9}\u{9},\"\\\\\"\u{a}:[],\"0\":-2.7598134887611657e-222 }\u{d},\u{9}\"\\\\\":\u{a}{\u{a}\"\u{1f600}\":{\u{9}\"a.b\"\u{a}\u{9}:\u{a}12\u{a}}}\u{a}}",
+       "1.3{\"\u{1f600}\":1.4[],0:2.2{\"a.b\":2.7{ab:3.1s\"\"},b:3.11[4.2{c:4.4f1.0096399311945736e-42=37368406699d3d3b}],ab:7.6[8.5f1e-400!,8.12true,8.17null,8.24f0.1e1=3ff0000000000000,8.30i-1=-1=bff0000000000000],\"\\\\\":8.38[],0:9.5f-2.7598134887611657e-222=91efec575295ac06},\"\\\\\":9.38{\"\u{1f600}\":11.1{\"a.b\":11.7i12=12=4028000000000000}}}\u{9}{\"\u{1f600}\":[],\"0\":{\"a.b\":{\"ab\":\"\"},\"b\":[{\"c\":1.0096399311945736e-42}],\"ab\":[1e-400,true,null,0.1e1,-1],\"\\\\\":[],\"0\":-2.7598134887611657e-222},\"\\\\\":{\"\u{1f600}\":{\"a.b\":12}}}\u{9}{\u{1}  \"\u{1f600}\": [],\u{1}  \"0\": {\u{1}    \"a.b\": {\u{1}      \"ab\": \"\"\u{1}    },\u{1}    \"b\": [\u{1}      {\u{1}        \"c\": 1.0096399311945736e-42\u{1}      }\u{1}    ],\u{1}    \"ab\": [\u{1}      1e-400,\u{1}      true,\u{1}      null,\u{1}      0.1e1,\u{1}      -1\u{1}    ],\u{1}    \"\\\\\": [],\u{1}    \"0\": -2.7598134887611657e-222\u{1}  },\u{1}  \"\\\\\": {\u{1}    \"\u{1f600}\": {\u{1}      \"a.b\": 12\u{1}    }\u{1}  }\u{1}}");
+  Case("\u{9}\u{a}[ \u{9}[ \u{a} 2.47,3282292062327e-324,{},{\u{a}}\u{a}\u{d},{ \u{a}},12],{} ,false]",
+       "2.1[2.4[3.2f2.47=4003c28f5c28f5c3,3.7f3282292062327e-324=9aadf26c74,3.26{},3.29{},5.3{},6.3i12=12=4028000000000000],6.7{},6.11false]\u{9}[[2.47,3282292062327e-324,{},{},{},12],{},false]\u{9}[\u{1}  [\u{1}    2.47,\u{1}    3282292062327e-324,\u{1}    {},\u{1}    {},\u{1}    {},\u{1}    12\u{1}  ],\u{1}  {},\u{1}  false\u{1}]");
+  Case("\u{a}\":\\u00a\\n\u{7f}\\u00E9\u{e9}\u{feff}",
+       "wrong 4 at 8, 2.8");
+  Case("\u{a}\u{a}[\u{a}0.1e1\u{9}\u{9}, [\u{9}\u{d}\u{d}\" ]\u{20ac}b/\u{ffff},a\",\u{9}-9223372036854775809,9.563992362519638e-106]\u{d},\u{a}\u{9}[]\u{d},{\u{a}\u{9}\"\\u000A\":\"\u{20ac}\\\"\"}\u{a},1.567328521484204e-188\u{a}] ",
+       "3.1[4.1f0.1e1=3ff0000000000000,4.10[4.14s\" ]\u{20ac}b/\u{ffff},a\",4.26i-9223372036854775809!=c3e0000000000000,4.47f9.563992362519638e-106=2a218c49e5f20dbc],5.2[],5.6{\"\\u000a\":6.2s\"\u{20ac}\\\"\"},7.2f1.567328521484204e-188=18f17546ede0dc8a]\u{9}[0.1e1,[\" ]\u{20ac}b/\u{ffff},a\",-9223372036854775809,9.563992362519638e-106],[],{\"\\n\":\"\u{20ac}\\\"\"},1.567328521484204e-188]\u{9}[\u{1}  0.1e1,\u{1}  [\u{1}    \" ]\u{20ac}b/\u{ffff},a\",\u{1}    -9223372036854775809,\u{1}    9.563992362519638e-106\u{1}  ],\u{1}  [],\u{1}  {\u{1}    \"\\n\": \"\u{20ac}\\\"\"\u{1}  },\u{1}  1.567328521484204e-188\u{1}]");
+  Case("{   \"x \\u0079\" \u{d}:\u{9}\u{d}{},\"\u{1f600}\":[\u{9}\u{d}[]\u{d}\u{d}] \u{a},\u{9}\"name\":false}",
+       "1.1{\"x y\":1.5{},\"\u{1f600}\":1.23[1.30[]],name:2.3false}\u{9}{\"x y\":{},\"\u{1f600}\":[[]],\"name\":false}\u{9}{\u{1}  \"x y\": {},\u{1}  \"\u{1f600}\": [\u{1}    []\u{1}  ],\u{1}  \"name\": false\u{1}}");
+  Case("[{\"[0\\u005D\"\u{d}:\u{d} -3.360147419108889e-66}]",
+       "1.1[1.2{\"[0]\":1.3f-3.360147419108889e-66=b256a5b8a6b2ffa1}]\u{9}[{\"[0]\":-3.360147419108889e-66}]\u{9}[\u{1}  {\u{1}    \"[0]\": -3.360147419108889e-66\u{1}  }\u{1}]");
+  Case("t\\ud800ue \u{d}",
+       "wrong 4 at 1, 1.2");
+  Case("{\"doc\":\"\",\"do\":[[\"[5][0]\"],[\"name[2]\",\"a\u{7f}1b\\u001f\\t\\u001F\u{df}\"]]}",
+       "2 \"\"\u{9}2 \"\"\u{9}");
+  Case("\u{a}[\u{9}\u{d}{\"a.b\":\u{9}{},\"name\":\u{d} {\u{a}\u{d}\"\\\\\":[\u{9}\u{d}\u{a}\"\\ud83d\\ude00z\\\"\\u0000\\u001f\u{df}{\u{e9}\",\" z\"] ,\"'\":-1e400  }} ,4.190271633647395e-278,\u{a}{\"c\":1.7976931348623159e308,\"-\":\u{a}\u{9}{\u{9}\u{d}\"\" ",
+       "wrong 4 at 152, 6.2")
+END Cases2;
+
+PROCEDURE Cases3;
+BEGIN
+  Case("{\u{d}\u{a},\\n\":{\u{a} \"-\":  1e400,\"\\u0061a\":\u{d}\u{a}\"b\u{1f600}\"\u{a},\u{a} \"\\\\\" \u{d}:\"\\u001f\\n\u{10ffff}\u{df}\u{ffff}\\u0009z\\\\\"}}",
+       "wrong 4 at 3, 2.1");
+  Case("{\"ab\" :\u{9}\u{9}null\u{a}, \"\u{e9}\":[],\"k\u{2028}\" : \u{d}0.0}\u{d}\u{a}",
+       "1.1{ab:1.2null,\"\u{e9}\":2.3[],\"k\\u2028\":2.10f0.0=0}\u{9}{\"ab\":null,\"\u{e9}\":[],\"k\u{2028}\":0.0}\u{9}{\u{1}  \"ab\": null,\u{1}  \"\u{e9}\": [],\u{1}  \"k\u{2028}\": 0.0\u{1}}");
+  Case("\u{9}null\u{d}",
+       "1.2null\u{9}null\u{9}null");
+  Case("[null\u{d},\u{9} 1e-400,[\u{9}\u{a}\u{d}\u{9}1.5294441642078487e-14\u{d}]\u{a}\u{a},{},\u{a} {\"a.\\u0062\" :\"\\\\\",\"c\":  1e3\u{d}, \u{9}\"[0\\u005D\"\u{a} :\"a\",\"\\u0030\":\"\u{20ac}\u{5}t\\/\",\u{a}\u{9}\"'\"\u{a}\u{d}:\u{a}\u{d}\"\u{20ac}z\\\"\u{e9}\\u0062\u{20ac}\u{10ffff}\\u007F\"\u{9}\u{a}}]",
+       "wrong 4 at 114, 6.18");
+  Case("{\u{a}\"\u{1f600}\" :\\ta\",\"\\u0027\" \u{9}:\"\\u00E9\"\u{a}\u{9},\"-\"\u{a}: I\"}\u{a}\u{9}",
+       "wrong 4 at 10, 2.6");
+  Case("{\"doc\":100000000000000000000,\"do\":[[\"'c'[1]\",0.5],[\"\\\"'\\\"\",false],[\"\\\"a.b\\\".\\\"'\\\"\",-1e400],[\"'\\ud83d\\ude00'.\\\"'\\\"\"],[\"\",true],[\"'\\ud83d\\ude00'.\\\"\\\\u000a\\\"\",-0.0]]}",
+       "2 100000000000000000000\u{9}2 100000000000000000000\u{9}2 100000000000000000000\u{9}2 100000000000000000000\u{9}0 true\u{9}2 true\u{9}");
+  Case("\u{a}b[\u{9}]",
+       "wrong 4 at 1, 2.1");
+  Case("[\u{d}\u{d}\"\\u0000 \\\\\"] ",
+       "1.1[1.4s\"\\u0000 \\\\\"]\u{9}[\"\\u0000 \\\\\"]\u{9}[\u{1}  \"\\u0000 \\\\\"\u{1}]");
+  Case("[\u{a}\u{a}true\u{a}] ",
+       "1.1[3.1true]\u{9}[true]\u{9}[\u{1}  true\u{1}]");
+  Case("[{\"\\uD83D\\ude00\":\u{a}\u{9}\"\",\u{a}\"x y\":\u{d}\"\\n \\\"\\u0061\\t{\u{20ac}\u{e9}\"},\u{9}\u{a}-1e400\u{9}\u{9}]",
+       "1.1[1.2{\"\u{1f600}\":1.3s\"\",\"x y\":3.1s\"\\u000a \\\"a\\u0009{\u{20ac}\u{e9}\"},4.1f-1e400!]\u{9}[{\"\u{1f600}\":\"\",\"x y\":\"\\n \\\"a\\t{\u{20ac}\u{e9}\"},-1e400]\u{9}[\u{1}  {\u{1}    \"\u{1f600}\": \"\",\u{1}    \"x y\": \"\\n \\\"a\\t{\u{20ac}\u{e9}\"\u{1}  },\u{1}  -1e400\u{1}]");
+  Case("[\u{d}\u{9} \" \"\u{9}\u{a},true,\"\u{feff} 1\u{e9}\\t\u{df}\u{2028}\u{2028}\"]",
+       "1.1[1.5s\" \",2.2true,2.7s\"\\ufeff 1\u{e9}\\u0009\u{df}\\u2028\\u2028\"]\u{9}[\" \",true,\"\u{feff} 1\u{e9}\\t\u{df}\u{2028}\u{2028}\"]\u{9}[\u{1}  \" \",\u{1}  true,\u{1}  \"\u{feff} 1\u{e9}\\t\u{df}\u{2028}\u{2028}\"\u{1}]");
+  Case("{\"doc\":{\"aa\":false,\"\\u006b\\u2028\":[\"\\t\\u001F\\u0000z\\\\\\u0031z\u{e9}\",\u{9}{\"\u{e9}\":1.0336839209140618e-87\u{a},\"\\n\":-1e400,\u{a}\"b\":\u{d}\u{a}\"\\u0000\u{ffff}\u{7f}\", \u{a}\"\u{1f600}\":\"\",\u{a}\"a\\u0062\"\u{9}\u{d}:\u{a}false}]\u{a}},\"do\":[[\"[5]\"],[\"\\\"a.b\\\"[0][2]\",\"x\"],[\"'x y'\"],[\"id\",1e300],[\"\\\"k\\\\u2028\\\"\",1e400],[\"'b'.c.c\"]]}",
+       "2 {\"aa\":false,\"k\u{2028}\":[\"\\t\\u001f\\u0000z\\\\1z\u{e9}\",{\"\u{e9}\":1.0336839209140618e-87,\"\\n\":-1e400,\"b\":\"\\u0000\u{ffff}\u{7f}\",\"\u{1f600}\":\"\",\"ab\":false}]}\u{9}1 {\"aa\":false,\"k\u{2028}\":[\"\\t\\u001f\\u0000z\\\\1z\u{e9}\",{\"\u{e9}\":1.0336839209140618e-87,\"\\n\":-1e400,\"b\":\"\\u0000\u{ffff}\u{7f}\",\"\u{1f600}\":\"\",\"ab\":false}]}\u{9}1 {\"aa\":false,\"k\u{2028}\":[\"\\t\\u001f\\u0000z\\\\1z\u{e9}\",{\"\u{e9}\":1.0336839209140618e-87,\"\\n\":-1e400,\"b\":\"\\u0000\u{ffff}\u{7f}\",\"\u{1f600}\":\"\",\"ab\":false}]}\u{9}0 {\"aa\":false,\"k\u{2028}\":[\"\\t\\u001f\\u0000z\\\\1z\u{e9}\",{\"\u{e9}\":1.0336839209140618e-87,\"\\n\":-1e400,\"b\":\"\\u0000\u{ffff}\u{7f}\",\"\u{1f600}\":\"\",\"ab\":false}],\"id\":1e300}\u{9}0 {\"aa\":false,\"k\u{2028}\":1e400,\"id\":1e300}\u{9}1 {\"aa\":false,\"k\u{2028}\":1e400,\"id\":1e300}\u{9}");
+  Case("[\u{a}\u{9}\u{a}\u{9}{},1.24722",
+       "wrong 4 at 0, 1.1");
+  Case("{\"doc\":[ ],\"do\":[[\"A[0]\"],[\"\\\"\\\\\\\\\\\"\",1],[\"\\\"x y\\\"\"],[\"\\\"[0]\\\".\",\"\\\\\\u00E9\u{7f}\"],[\"name\"]]}",
+       "2 []\u{9}2 []\u{9}2 []\u{9}3 []\u{9}2 []\u{9}");
+  Case("{\"doc\":{\u{a}\u{d}\"c\":\"\"\u{d}},\"do\":[[\"\\\"x y\\\".\\\"a.b\\\"[5]\"],[\"\",true],[\"b\",-0.0],[\"\",null],[\"[0].'k\\u2028'\",\"\u{10ffff}\"]]}",
+       "1 {\"c\":\"\"}\u{9}0 true\u{9}2 true\u{9}0 null\u{9}0 [{\"k\u{2028}\":\"\u{10ffff}\"}]\u{9}");
+  Case("false ",
+       "1.1false\u{9}false\u{9}false");
+  Case("-1.7471\u{1}0166664644e-40",
+       "wrong 4 at 7, 1.8");
+  Case("{\"[0]\":\"z\" ,\"id\":\"\\u0000\u{e9}\\u001F\"}\u{a}\u{a}",
+       "1.1{\"[0]\":1.2sz,id:1.13s\"\\u0000\u{e9}\\u001f\"}\u{9}{\"[0]\":\"z\",\"id\":\"\\u0000\u{e9}\\u001f\"}\u{9}{\u{1}  \"[0]\": \"z\",\u{1}  \"id\": \"\\u0000\u{e9}\\u001f\"\u{1}}");
+  Case("{ \u{a}\"\\u00E9\":true,\"A\":\"\u{df}\\\"\"\u{d},\u{d}\"k\u{2028}\":  -7.87750402042373e-256\u{a},\u{a}\"0\":\u{a}\":\\n\",\"a\\u0061\"\u{9}\u{9}:\"\u{ffff}1\u{1f600}{\\uD83D\\ude00\\u0020\u{20ac}\u{feff}\"}",
+       "1.1{\"\u{e9}\":2.1true,A:2.15s\"\u{df}\\\"\",\"k\\u2028\":2.27f-7.87750402042373e-256=8af7a7fc90e3adb4,0:4.1s\":\\u000a\",aa:5.7s\"\u{ffff}1\u{1f600}{\u{1f600} \u{20ac}\\ufeff\"}\u{9}{\"\u{e9}\":true,\"A\":\"\u{df}\\\"\",\"k\u{2028}\":-7.87750402042373e-256,\"0\":\":\\n\",\"aa\":\"\u{ffff}1\u{1f600}{\u{1f600} \u{20ac}\u{feff}\"}\u{9}{\u{1}  \"\u{e9}\": true,\u{1}  \"A\": \"\u{df}\\\"\",\u{1}  \"k\u{2028}\": -7.87750402042373e-256,\u{1}  \"0\": \":\\n\",\u{1}  \"aa\": \"\u{ffff}1\u{1f600}{\u{1f600} \u{20ac}\u{feff}\"\u{1}}");
+  Case("{ \u{9}\"\\u006Eame\"\u{9}:null\u{a},\"\"\u{d}:{}\u{a}\u{9}}",
+       "1.1{name:1.4null,\"\":2.2{}}\u{9}{\"name\":null,\"\":{}}\u{9}{\u{1}  \"name\": null,\u{1}  \"\": {}\u{1}}");
+  Case("\"/\u{1f600}//\u{1f600}\\u0000\u{20ac}\u{20ac}\"",
+       "1.1s\"/\u{1f600}//\u{1f600}\\u0000\u{20ac}\u{20ac}\"\u{9}\"/\u{1f600}//\u{1f600}\\u0000\u{20ac}\u{20ac}\"\u{9}\"/\u{1f600}//\u{1f600}\\u0000\u{20ac}\u{20ac}\"");
+  Case("{\"doc\":\"\u{10ffff}\\/\u{e9}{\\u2028\u{7f}/b\",\"do\":[[\"b.b.\\\"k\\\\u2028\\\"\",{}],[\"\",1],[\"'x y'\",\"x\"],[\"\\\"k\\\\u2028\\\"\"],[\"[0]\",\"x\"],[\"'\\\\'.c[0]\"]]}",
+       "2 \"\u{10ffff}/\u{e9}{\u{2028}\u{7f}/b\"\u{9}0 1\u{9}2 1\u{9}2 1\u{9}2 1\u{9}2 1\u{9}");
+  Case("7.252145635864487e-185\u{9}\u{9}",
+       "1.1f7.252145635864487e-185=19b3b8bfd623c9b9\u{9}7.252145635864487e-185\u{9}7.252145635864487e-185");
+  Case("{\"doc\":\"\",\"do\":[[\"\\\"\\\\\\\\\\\"[2]\\\"\\\\q\\\"\",-0.0],[\"[2].\\\"x y\\\"\",true],[\"'\\u00e9'\",{\"b\":\u{9} {\"\\\\\":-9223372036854775809,\u{a}\u{a}\"aa\":\"\u{1f600}b\u{2028}\u{1f600}\\u001fb\\\"\\u0020\",\"-\"\u{9}: \"\",\u{d}\u{d}\"\"\u{a}:\u{d} \"\u{df}\" , \u{d}\"name\" \u{d}:-1\u{9}\u{d}},\"name\"\u{d}:null}],[\"\"],[\"'\\u00e9'.aa\",\"x\"]]}",
+       "3 \"\"\u{9}2 \"\"\u{9}2 \"\"\u{9}0 \u{9}0 {\"\u{e9}\":{\"aa\":\"x\"}}\u{9}");
+  Case("\u{a}t]\u{a} ",
+       "wrong 4 at 2, 2.2");
+  Case(" \u{d}\"1:z\"",
+       "1.3s\"1:z\"\u{9}\"1:z\"\u{9}\"1:z\"");
+  Case("{\"doc\":[\u{a}-9223372036854775809,null\u{d} ],\"do\":[[\"'\\\\'\",\"\"],[\"id[2]\"],[\"\",0.5],[\"[0]\",{ \u{9}\u{d}\"\\u006B\\u2028\":\"\\u000A\\u0062\"}],[\"'name'[0]\",[[\u{9}\"\\u00E9,\u{20ac}\\u001F\\\"\\u007B\\\\ \",3.777339845958765e-240\u{9}\u{d}]\u{9}\u{d},\u{9}-1.0119944556307417e-125, -9223372036854775809\u{d}]]]}",
+       "2 [-9223372036854775809,null]\u{9}2 [-9223372036854775809,null]\u{9}0 0.5\u{9}2 0.5\u{9}2 0.5\u{9}");
+  Case("\"\u{2028}\\u\\ud80000e9,\"  ",
+       "wrong 4 at 6, 1.5");
+  Case("{\"\":\u{9}\u{d}{\u{9}\u{9}\u{d}\"n\\u0061m\\u0065\"\u{d} :-2.+58939080050634043e-288,\"[0]\":\"\\uFFFF{ ,\\u007b\u{feff}\u{df}:\"\u{9},\"-\":\"\"\u{9}},\"a\":\u{a}\u{a}{\u{a}\u{9}}}",
+       "wrong 4 at 32, 1.33");
+  Case("[\u{a}{\"-\": false,\u{9}\u{a}\"a\":1e-400\u{a},\u{9}\"\\\"\":\"\u{7f}\\\\{\"\u{d} ,\u{a}\"id\":\"\u{e9}\\u000a\\u0061,a\\\\\\/\u{20ac}\", \u{a}\"\\u000A\":\"\\uffff\"\u{d}}]",
+       "1.1[2.1{-:2.2false,a:3.1f1e-400!,\"\\\"\":4.3s\"\\u007f\\\\{\",id:5.1s\"\u{e9}\\u000aa,a\\\\/\u{20ac}\",\"\\u000a\":6.1s\"\u{ffff}\"}]\u{9}[{\"-\":false,\"a\":1e-400,\"\\\"\":\"\u{7f}\\\\{\",\"id\":\"\u{e9}\\na,a\\\\/\u{20ac}\",\"\\n\":\"\u{ffff}\"}]\u{9}[\u{1}  {\u{1}    \"-\": false,\u{1}    \"a\": 1e-400,\u{1}    \"\\\"\": \"\u{7f}\\\\{\",\u{1}    \"id\": \"\u{e9}\\na,a\\\\/\u{20ac}\",\u{1}    \"\\n\": \"\u{ffff}\"\u{1}  }\u{1}]");
+  Case("\u{d} [\u{9}\u{a}]",
+       "1.3[]\u{9}[]\u{9}[]");
+  Case("\u{d}\u{d}0.1e1",
+       "1.3f0.1e1=3ff0000000000000\u{9}0.1e1\u{9}0.1e1");
+  Case("{\"doc\":{\u{9}\u{a}\u{a}\u{a}\"\u{e9}\"\u{9}:\u{9}1.0 },\"do\":[[\"[0]\",[\u{a}\u{9}\u{d}\u{d}\"\\u0000\\udbff\\udfff \"]]]}",
+       "2 {\"\u{e9}\":1.0}\u{9}");
+  Case("{\"doc\":{\"-\" : [{}]\u{9}},\"do\":[[\"[0]\",{\"\\ud83d\\ude00\":\u{9}\u{d}{\"\"\u{9} :\u{a} \"\\u000a1\\/\",\"a.b\"\u{a}\u{9}: \"b\\u0020\\u00001\\\"\\\\\\ta\",\"\u{e9}\"\u{d}:\"\\\"\"\u{d}\u{d}}\u{a}\u{9}}]]}",
+       "2 {\"-\":[{}]}\u{9}");
+  Case("\u{a}\u{9}[\u{a}\u{9}\u{d}[-6.3185727499030376e-170,[]\u{a}\u{a},\",\\\\\u{e9}:\\u001F\\u0061\\u0062\u{ffff}\", null,\u{a}[\u{a}\"\u{feff}b\\uD83D\\ude00:,\\ufeff\u{7f}\\ud83d\\ude00\" \u{a},[],{\"[0]\":\u{d}-3.194408769143317e-288,\"A\":\u{d}\u{a}9223372036854775808\u{a}\u{a}} \u{d}]]\u{a}\u{d}]",
+       "2.2[3.3[3.4f-6.3185727499030376e-170=9cce85e02c3a2633,3.29[],5.2s\",\\\\\u{e9}:\\u001fab\u{ffff}\",5.30null,6.1[7.1s\"\\ufeffb\u{1f600}:,\\ufeff\\u007f\u{1f600}\",8.2[],8.5{\"[0]\":8.6f-3.194408769143317e-288=843f2169881e038b,A:8.37i9223372036854775808!=43e0000000000000}]]]\u{9}[[-6.3185727499030376e-170,[],\",\\\\\u{e9}:\\u001fab\u{ffff}\",null,[\"\u{feff}b\u{1f600}:,\u{feff}\u{7f}\u{1f600}\",[],{\"[0]\":-3.194408769143317e-288,\"A\":9223372036854775808}]]]\u{9}[\u{1}  [\u{1}    -6.3185727499030376e-170,\u{1}    [],\u{1}    \",\\\\\u{e9}:\\u001fab\u{ffff}\",\u{1}    null,\u{1}    [\u{1}      \"\u{feff}b\u{1f600}:,\u{feff}\u{7f}\u{1f600}\",\u{1}      [],\u{1}      {\u{1}        \"[0]\": -3.194408769143317e-288,\u{1}        \"A\": 9223372036854775808\u{1}      }\u{1}    ]\u{1}  ]\u{1}]");
+  Case("\u{d}-0.0",
+       "1.2f-0.0=8000000000000000\u{9}-0.0\u{9}-0.0");
+  Case("\u{d}\u{a}\",\u{df}\\u001f\u{feff}\\\"\\\\\\u0000\u{20ac}\"",
+       "2.1s\",\u{df}\\u001f\\ufeff\\\"\\\\\\u0000\u{20ac}\"\u{9}\",\u{df}\\u001f\u{feff}\\\"\\\\\\u0000\u{20ac}\"\u{9}\",\u{df}\\u001f\u{feff}\\\"\\\\\\u0000\u{20ac}\"");
+  Case("{\u{9}\u{a}\"aa\"\u{a} :\"\\n\\u002c\"\u{d},\"\\\"\"\u{d}:\u{a} \":\u{20ac}\",\u{a}id\":\u{d}\"\" }",
+       "wrong 4 at 38, 5.1");
+  Case("[\u{a}\u{9}] ",
+       "1.1[]\u{9}[]\u{9}[]");
+  Case("[\u{a}\u{a}0.1e1\u{d},3.6399402574571496e-28 ,\"b\u{1f600}\",\"z\\n\u{1f600}\u{20ac}\\u007B\u{1f600}\\u0062a\",\"\\u007a\u{20ac}\"]",
+       "1.1[3.1f0.1e1=3ff0000000000000,3.8f3.6399402574571496e-28=3a3cd6ad0951d539,3.32s\"b\u{1f600}\",3.37s\"z\\u000a\u{1f600}\u{20ac}{\u{1f600}ba\",3.59s\"z\u{20ac}\"]\u{9}[0.1e1,3.6399402574571496e-28,\"b\u{1f600}\",\"z\\n\u{1f600}\u{20ac}{\u{1f600}ba\",\"z\u{20ac}\"]\u{9}[\u{1}  0.1e1,\u{1}  3.6399402574571496e-28,\u{1}  \"b\u{1f600}\",\u{1}  \"z\\n\u{1f600}\u{20ac}{\u{1f600}ba\",\u{1}  \"z\u{20ac}\"\u{1}]");
+  Case("{\u{a}\"\u{e9}\":[\u{9}\u{9}92233720368\\udc004775807\u{a} ,{\u{a}\"c",
+       "wrong 4 at 21, 2.19");
+  Case("{\"doc\":{},\"do\":[[\"\\\"\\\"\",[\u{a}\u{a}\"\",\u{d}false  ,\"\\u007b\\u00201\",\u{a}\u{d}{\"0\"\u{d}:\"\\\\\u{feff}\u{e9}/\\\\1\\\\\u{e9}\"\u{9}\u{d},\u{a} \"name\":\"\\\"\u{df}\u{2028}:\u{1f600}\\u001Fa,\",\u{a}\u{a}\"\\\\\":\u{d}\u{a}\"\u{20ac},\"}\u{d} ,\" \"\u{a}]],[\"[2]\",{}]]}",
+       "0 {\"\":[\"\",false,\"{ 1\",{\"0\":\"\\\\\u{feff}\u{e9}/\\\\1\\\\\u{e9}\",\"name\":\"\\\"\u{df}\u{2028}:\u{1f600}\\u001fa,\",\"\\\\\":\"\u{20ac},\"},\" \"]}\u{9}2 {\"\":[\"\",false,\"{ 1\",{\"0\":\"\\\\\u{feff}\u{e9}/\\\\1\\\\\u{e9}\",\"name\":\"\\\"\u{df}\u{2028}:\u{1f600}\\u001fa,\",\"\\\\\":\"\u{20ac},\"},\" \"]}\u{9}");
+  Case("[\u{d}\u{a}\"\" ,1.2255168320947391e-222,f\u{feff}lse,\u{9}{\"\u{e9}\":false  ,\u{9}\u{9}\"\\u0027\":\u{a}\"\"},[\u{9}\u{9}\"1\" ,  \",\\u002c\u{2028}\u{1f600}/a\\u0020\\ufeff\"]]",
+       "wrong 4 at 32, 2.30");
+  Case("{\"doc\":-1.0282535033574649e-271,\"do\":[[\"[1][0].\\\"[0]\\\"\"],[\"-.\\\"\\u00e9\\\"\",1e300],[\"b.'b'\",true],[\"a.'c'\",null],[\"\",1],[\"A\"]]}",
+       "2 -1.0282535033574649e-271\u{9}2 -1.0282535033574649e-271\u{9}2 -1.0282535033574649e-271\u{9}2 -1.0282535033574649e-271\u{9}0 1\u{9}2 1\u{9}");
+  Case("\u{9}{\"\\u0027\":0,\"\\u0069d\":{\u{a} \"\\\"\"\u{a}: 1E+2,\"name\":{\u{9}\u{a}\"\u{1f600}\":{ \"\\u006B\u{2028}\" :\"\u{10ffff}\\u00E9",
+       "wrong 4 at 70, 4.18");
+  Case("-2.02262464368376e-156 ,[\u{d} \"\\\" \u{10ffff}\u{7f}\u{20ac}\u{7f}\u{df}\u{20ac}\",\"\\\\\u{7f} \",\"1\\u0009\\\"\"]\u{d}\u{9}] ",
+       "wrong 4 at 23, 1.24");
+  Case("[2.6324703529908026e-285\u{9}\u{9},\u{a}\"\"]",
+       "1.1[1.2f2.6324703529908026e-285=4d90d90038846d7,2.1s\"\"]\u{9}[2.6324703529908026e-285,\"\"]\u{9}[\u{1}  2.6324703529908026e-285,\u{1}  \"\"\u{1}]");
+  Case("\u{9}-2.1663775127052288e-302",
+       "1.2f-2.1663775127052288e-302=814db668fdb5ca3b\u{9}-2.1663775127052288e-302\u{9}-2.1663775127052288e-302");
+  Case("true \u{a}",
+       "1.1true\u{9}true\u{9}true");
+  Case("[\u{9}\"\"\u{a}\u{9},\"z{\u{1f600}\u{1f600}\\u0000\u{10ffff}\u{feff} \"]",
+       "1.1[1.3s\"\",2.3s\"z{\u{1f600}\u{1f600}\\u0000\u{10ffff}\\ufeff \"]\u{9}[\"\",\"z{\u{1f600}\u{1f600}\\u0000\u{10ffff}\u{feff} \"]\u{9}[\u{1}  \"\",\u{1}  \"z{\u{1f600}\u{1f600}\\u0000\u{10ffff}\u{feff} \"\u{1}]")
+END Cases3;
+
+PROCEDURE Cases4;
+BEGIN
+  Case(" \u{a}-1.L09563032197683e-242\u{d}\u{a}",
+       "wrong 4 at 5, 2.4");
+  Case("{\u{d}\u{9}\"a\":\u{9}\"\u{20ac}\",\"'\":\"\\u20",
+       "wrong 4 at 18, 1.17");
+  Case("{\"doc\":3.0E0,\"do\":[[\"\\\"\\\"\",{ \u{9}\"0\":[\" \\u0031\"\u{d},\u{d}\"\u{10ffff}1a\"]}],[\"\",\"\u{2028}\\/\"],[\"\",[\u{a}\u{9} \"{\",false,\u{a}5e-324,[\u{9}\u{a}\"\\\\\"\u{a} ,\"\u{ffff}b\",\"\u{feff}{{\\ufeff\u{10ffff}\\ud83d\\ude00\\u001f\u{7f}\"\u{a}\u{9},\u{a}\u{a}false\u{a}, -5.350548188823694e-68],\u{d}\"a\u{1f600}\\u000a\"]]]}",
+       "2 3.0E0\u{9}0 \"\u{2028}/\"\u{9}0 [\"{\",false,5e-324,[\"\\\\\",\"\u{ffff}b\",\"\u{feff}{{\u{feff}\u{10ffff}\u{1f600}\\u001f\u{7f}\",false,-5.350548188823694e-68],\"a\u{1f600}\\n\"]\u{9}");
+  Case("{\"doc\":5e-324,\"do\":[[\"\",-0.0],[\"\\\"k\\\\u2028\\\".\\\"[0]\\\"[0]\"]]}",
+       "0 -0.0\u{9}2 -0.0\u{9}");
+  Case("{\"doc\":9223372036854775808,\"do\":[[\"name\",\"\u{2028}\"],[\"\\\"\\\\u000a\\\".A.c\",{\"\\u000A\"\u{a}\u{d}:\u{a}\u{a}[\",\",false,\u{9}null\u{d}],\"A\":[true,\"\\u007F\u{20ac}\\u0061\",\u{a}\"\u{feff}\\u003A\" \u{a}, \u{9}4.221822197362153e-259,\"\\u001F\\u002C\u{1f600}\"]\u{d}}],[\"\",{\"\\u000a\": 3.715997081272554e-192}],[\"\",null]]}",
+       "2 9223372036854775808\u{9}2 9223372036854775808\u{9}0 {\"\\n\":3.715997081272554e-192}\u{9}0 null\u{9}");
+  Case("{\"doc\":1e400,\"do\":[[\"[0].ab\"],[\"[0].'k\\u2028'[1]..a\",{\u{d}\"\\n\":100000000000000000000\u{a} ,\"k\u{2028}\":0 ,\u{9}\u{d}\"aa\":\u{9}\u{9}{\"'\":\u{9}\"\"}\u{a},\"a\"\u{a} :{\u{9} \"\"\u{d}:\"\\u0009\\u007F\u{e9}\\/b\\\\\\/\u{df}\",\u{d}\"\\\"\":\",\u{20ac}\"},\"[0]\":1e-2}]]}",
+       "2 1e400\u{9}3 1e400\u{9}");
+  Case("-6.691008527616896e-101\u{9}\u{a}",
+       "1.1f-6.691008527616896e-101=ab22bb9180f9e9b9\u{9}-6.691008527616896e-101\u{9}-6.691008527616896e-101");
+  Case("{\"doc\":\"\",\"do\":[[\"'name'.\\\"\\ud83d\\ude00\\\"[\",true],[\"\\\"\\ud83d\\ude00\\\"[0]\",-0.0],[\"[1].aa\",true],[\"'ab'.'\\ud83d\\ude00'.b\",0.5],[\"\\\"\\u00e9\\\"\"],[\"\\\"\\\\u000a\\\".\\\"'\\\"\",null]]}",
+       "3 \"\"\u{9}2 \"\"\u{9}2 \"\"\u{9}2 \"\"\u{9}2 \"\"\u{9}2 \"\"\u{9}");
+  Case("0.1e1",
+       "1.1f0.1e1=3ff0000000000000\u{9}0.1e1\u{9}0.1e1");
+  Case("\u{9}'{}nan",
+       "wrong 4 at 1, 1.2");
+  Case("[\u{9}1e400,[\u{a} -0.0]\u{9},123456789012345678",
+       "wrong 4 at 0, 1.1");
+  Case("[ \u{d}{} \u{9},null,\u{d}\u{a}[{\u{d}\u{9}\"name\"\u{9}:true\u{a}\u{d}}]]\u{9}\u{d}NaN",
+       "wrong 4 at 38, 3.7");
+  Case("{\u{a}\u{9}\"A\"\u{a}:\u{a}\" Infinity\\\\\",\u{d}\u{9}\"i\\u0064\":-0,\u{d}\"\\\\\"\u{9}:[ ]}",
+       "1.1{A:2.2s\" Infinity\\\\\",id:4.17i-0=0=8000000000000000,\"\\\\\":4.31[]}\u{9}{\"A\":\" Infinity\\\\\",\"id\":-0,\"\\\\\":[]}\u{9}{\u{1}  \"A\": \" Infinity\\\\\",\u{1}  \"id\": -0,\u{1}  \"\\\\\": []\u{1}}");
+  Case("6.647164211407583e-11",
+       "1.1f6.647164211407583e-11=3dd24586a68f345b\u{9}6.647164211407583e-11\u{9}6.647164211407583e-11");
+  Case("[\u{9}\u{d} \"\\\\ \u{ffff}:\u{10ffff}z\u{ffff}\\\"\", null,\"z\\u0009\u{10ffff}\"\u{9}\u{a},1.7976931[348623157e308,\u{9}\u{d}\":\"]",
+       "wrong 4 at 55, 2.11");
+  Case(" \u{d}{\"[0\\u005d\" \u{9}:{\u{9}\u{d}\"\\u0078 y\":  null\u{9} }}",
+       "1.3{\"[0]\":1.4{\"x y\":1.20null}}\u{9}{\"[0]\":{\"x y\":null}}\u{9}{\u{1}  \"[0]\": {\u{1}    \"x y\": null\u{1}  }\u{1}}");
+  Case("{\"doc\":{ \u{d}\u{9}\"b\":\u{d}\u{d}[] },\"do\":[[\"0.'x y'.\\\"\\\\\\\\\\\"\",0.5],[\"\",0e999999999999],[\"\\\"[0]\\\".\\\"x y\\\"\",true],[\"aa\",null],[\"''\",0.5]]}",
+       "0 {\"b\":[],\"0\":{\"x y\":{\"\\\\\":0.5}}}\u{9}0 0.0\u{9}2 0.0\u{9}2 0.0\u{9}2 0.0\u{9}");
+  Case("{\"doc\":[\u{d} {\"c\":[\u{d} \"z\"\u{a}\u{a},false, \"\u{1f600}b\\\\\",\"\\u0020\\u0009\",\"\"]\u{9},\"\u{1f600}\":{\"b\":\"\\/{\u{2028}\"\u{9},\u{a}\u{d}\"id\"\u{d}:\"b\\u000Az\u{feff}\\u007b\\u0009\u{1f600}\\u000A\"\u{d}\u{a}}},\u{a}{}\u{a} ],\"do\":[[\"\"],[\"-.0.\\\"\\ud83d\\ude00\\\"\",[\u{d}  []\u{a}, {\"\u{1f600}\":\" \\u0000\\u001f\u{feff}\u{feff}\u{1f600}\\\"a\",\u{d}\u{d}\"\\n\":\u{d}\"\"\u{d}\u{9}}\u{9}]]]}",
+       "0 \u{9}0 {\"-\":{\"0\":{\"\u{1f600}\":[[],{\"\u{1f600}\":\" \\u0000\\u001f\u{feff}\u{feff}\u{1f600}\\\"a\",\"\\n\":\"\"}]}}}\u{9}");
+  Case("\u{9}\u{a}9007199254740993\u{a}\u{9}",
+       "2.1i9007199254740993=9007199254740993=4340000000000000\u{9}9007199254740993\u{9}9007199254740993");
+  Case("{\"id\":9223372036854775807\u{a}, \"\u{1f600}\"\u{a}\u{a}:\"\u{ffff}\",\u{a}\"ab\":\"aa\\u0000\"\u{9}\u{d},\"c\":\"\\\"\\\\\",\"a.b\":\"Infinity\u{20ac}/\\u00e9\"\u{a}}",
+       "1.1{id:1.2i9223372036854775807=9223372036854775807=43e0000000000000,\"\u{1f600}\":2.3s\"\u{ffff}\",ab:5.1s\"aa\\u0000\",c:5.19s\"\\\"\\\\\",\"a.b\":5.30s\"Infinity\u{20ac}/\u{e9}\"}\u{9}{\"id\":9223372036854775807,\"\u{1f600}\":\"\u{ffff}\",\"ab\":\"aa\\u0000\",\"c\":\"\\\"\\\\\",\"a.b\":\"Infinity\u{20ac}/\u{e9}\"}\u{9}{\u{1}  \"id\": 9223372036854775807,\u{1}  \"\u{1f600}\": \"\u{ffff}\",\u{1}  \"ab\": \"aa\\u0000\",\u{1}  \"c\": \"\\\"\\\\\",\u{1}  \"a.b\": \"Infinity\u{20ac}/\u{e9}\"\u{1}}");
+  Case("{\u{9}\u{9}\u{9}\"0\": \u{d}{ \"\\u0061\"\u{d}\u{d}:\"\u{ffff}\\\\\",\"-\":\"b\\\\\\u0009\u{feff}\u{ffff}\\/\u{df}\\u20ac\",\"x \\u0079\"\u{d}:\u{d}\u{9}\",\u{2028}\",\u{9}\u{a}\"\\u005B0]\":-5.833501814862311e-202, \u{9}\"a.b\"\u{d}\u{9}:\u{d}\"\"\u{9}},  \"\":{ \u{9}\"a\": 0.1,\"0:\"\"\u{a}\u{a}}\u{9}}\u{a}\u{9}",
+       "wrong 4 at 158, 2.73");
+  Case("\u{d}{\"\\u0061\\u002Eb\"\u{a}\"\u{10ffff}b\u{1f600}\",\"k\\u2028\"\u{d}:false\u{9},\"\":\"1\"\u{d},\u{a}\u{a}\"i",
+       "wrong 4 at 18, 2.1");
+  Case("\u{d}fals\u{d}e",
+       "wrong 4 at 5, 1.6");
+  Case("{\"b\":{\u{a}\\\\\"\u{a}\u{a}\u{d}\u{a}false\u{a}\u{a}} }\u{9}\u{a}",
+       "wrong 4 at 7, 2.1");
+  Case("{\"doc\":0.1,\"do\":[[\"\",{ \"-\":\"\u{20ac}\\u0000\\n\\n\\\"\\u00e9\\\"a\",\"b\":\u{9}\u{a}[],\"a\": 2.529462680494203e-278}],[\"[5]\"]]}",
+       "0 {\"-\":\"\u{20ac}\\u0000\\n\\n\\\"\u{e9}\\\"a\",\"b\":[],\"a\":2.529462680494203e-278}\u{9}2 {\"-\":\"\u{20ac}\\u0000\\n\\n\\\"\u{e9}\\\"a\",\"b\":[],\"a\":2.529462680494203e-278}\u{9}");
+  Case("\"\u{2028},\\uD83D\\uDE00\\t\\/\\u0009 b\"",
+       "1.1s\"\\u2028,\u{1f600}\\u0009/\\u0009 b\"\u{9}\"\u{2028},\u{1f600}\\t/\\t b\"\u{9}\"\u{2028},\u{1f600}\\t/\\t b\"");
+  Case("{ \u{d}trux y\":\u{d}\u{a}1e400}\u{a}\u{a}",
+       "wrong 4 at 3, 1.4");
+  Case("{\"\\\\\":[false\u{9}\u{a},\u{9}\u{d}\":\u{df}\u{feff}NaN \\u0000\u{feff}z{\",\u{a}\"\"]\u{a}\u{9}}",
+       "1.1{\"\\\\\":1.2[1.8false,2.4s\":\u{df}\\ufeffNaN \\u0000\\ufeffz{\",3.1s\"\"]}\u{9}{\"\\\\\":[false,\":\u{df}\u{feff}NaN \\u0000\u{feff}z{\",\"\"]}\u{9}{\u{1}  \"\\\\\": [\u{1}    false,\u{1}    \":\u{df}\u{feff}NaN \\u0000\u{feff}z{\",\u{1}    \"\"\u{1}  ]\u{1}}");
+  Case("[\u{d}\u{d}\u{a} \"^]",
+       "wrong 4 at 5, 2.2");
+  Case("[-92233\\72036854775808 \u{9}]",
+       "wrong 4 at 7, 1.8");
+  Case("\u{a}\u{9}[\u{9}[\u{9}\u{d}1.629658829710253e-60,\u{a} [\u{9} ],false\u{a},0,9007199254740993],0]",
+       "2.2[2.4[2.7f1.629658829710253e-60=3384f338d913bde6,3.2[],3.7false,4.2i0=0=0,4.4i9007199254740993=9007199254740993=4340000000000000],4.22i0=0=0]\u{9}[[1.629658829710253e-60,[],false,0,9007199254740993],0]\u{9}[\u{1}  [\u{1}    1.629658829710253e-60,\u{1}    [],\u{1}    false,\u{1}    0,\u{1}    9007199254740993\u{1}  ],\u{1}  0\u{1}]");
+  Case("{\"doc\":0e999999999999,\"do\":[[\"\",0.5],[\"\"],[\"[1]\",[\u{9} \u{d}[false,5.95811503816864e-247]]]]}",
+       "0 0.5\u{9}0 \u{9}1 \u{9}");
+  Case("{\"doc\":5.596223308880966e-285,\"do\":[[\"'aa'.\\\"\\\\u000a\\\"[5]\",-1.914831660217805e-289],[\"[3]\\\"\\\\q\\\"\",[ \u{d}\u{a}[\u{9}\"\u{10ffff}\u{ffff}\",\"z\"]]],[\"\",1],[\"\\\"\\\\\\\"\\\"\"],[\"[5]\",true],[\"\\\"\\\\\\\"\\\"[0]\",true]]}",
+       "2 5.596223308880966e-285\u{9}3 5.596223308880966e-285\u{9}0 1\u{9}2 1\u{9}2 1\u{9}2 1\u{9}");
+  Case("\u{9}\u{9}[\u{9}[]]",
+       "1.3[1.5[]]\u{9}[[]]\u{9}[\u{1}  []\u{1}]");
+  Case("\u{d}\u{a}1e-2 \u{d}",
+       "2.1f1e-2=3f847ae147ae147b\u{9}1e-2\u{9}1e-2");
+  Case("false \u{d}",
+       "1.1false\u{9}false\u{9}false");
+  Case("123456789012345678901234567890",
+       "1.1i123456789012345678901234567890!=45f8ee90ff6c373e\u{9}123456789012345678901234567890\u{9}123456789012345678901234567890");
+  Case("{\"doc\":false,\"do\":[[\"''.0[1]\",0.5],[\"\\\"'\\\"[5]\",\"x\"],[\"A[1]\"],[\"[5][0].\\\"x y\\\"\"],[\"a\",{\u{a}\"\\\"\":{\"\\u0063\":\u{a}\"\u{20ac}\\/\",\u{9}\u{9}\"\":\u{d}\u{a}\"z\\u007a\",\"\u{e9}\":\u{9}\u{9}false,\u{9} \"\\u000A\":\"\"\u{9}\u{a},\"x y\":\u{a}\u{d}\"\u{e9}\"\u{a} },\u{d}\u{9}\"ab\":\"\u{7f}\",\"x\\u0020y\":null,\"\\n\":{\u{d}\u{9}}\u{d},\u{9}\u{9}\"\\u0063\"\u{a}:\u{d}\u{9}\"\\u007Az\"}],[\"'ab'.ab.\\\"k\\\\u2028\\\"[x]\"]]}",
+       "2 false\u{9}2 false\u{9}2 false\u{9}2 false\u{9}2 false\u{9}3 false\u{9}");
+  Case("{\"doc\":{\u{9}\u{d}\"A\":\"\u{10ffff}{\u{df}\",\u{9}\u{9}\"a.b\":\"\"},\"do\":[[\"\"],[\"[5]\",\"\\u001f1z\\u001F\\uFEFF \\u001F\\u001F\"],[\"[2].a\",\"\\u0062\u{e9}\\u0061\u{e9}1\\u002c\u{e9}\u{7f}\"],[\"[0].id\\\"\\\\q\\\"\",9007199254740993],[\"aa'\"],[\"[1]\",null]]}",
+       "0 \u{9}1 \u{9}1 \u{9}3 \u{9}3 \u{9}1 \u{9}");
+  Case("\u{9}\u{d}{\"\u{e9}\"\u{d}:\"\u{2028}\" ,\"\\u0041\":\" \\n\\/\",\"\\\"\"\u{a}\u{a}:\"\u{ffff}1\\u002C\"} \u{a}",
+       "1.3{\"\u{e9}\":1.4s\"\\u2028\",A:1.14s\" \\u000a/\",\"\\\"\":1.31s\"\u{ffff}1,\"}\u{9}{\"\u{e9}\":\"\u{2028}\",\"A\":\" \\n/\",\"\\\"\":\"\u{ffff}1,\"}\u{9}{\u{1}  \"\u{e9}\": \"\u{2028}\",\u{1}  \"A\": \" \\n/\",\u{1}  \"\\\"\": \"\u{ffff}1,\"\u{1}}");
+  Case("\"\\u0000\u{2028}\"",
+       "1.1s\"\\u0000\\u2028\"\u{9}\"\\u0000\u{2028}\"\u{9}\"\\u0000\u{2028}\"");
+  Case("{\"'\" \u{9}:\u{9}\u{9}[]}\u{9}\u{a}",
+       "1.1{\"'\":1.2[]}\u{9}{\"'\":[]}\u{9}{\u{1}  \"'\": []\u{1}}");
+  Case(" \u{d}{\u{a}  \"k\\u2028\":nul",
+       "wrong 4 at 16, 2.13");
+  Case("[\u{d}\u{d}nul\u{9}\u{9},\u{d}\u{d}\"\u{1f}u001f\"]",
+       "wrong 4 at 6, 1.7");
+  Case(" \u{d}{\"'\":\u{d}\u{d}6.391401305048559e-290\u{9},\"id\":{\"\\u006b\\u2028\":\u{d}\"b1\"\u{9}, \"\\u0061b\" :\"\u{feff}\\\\\"\u{d}},\"b\":{\"\\u006E\\u0061me\":\"\u{df}\"\u{d},\u{d}\"\\n\":-1,\u{d}\"b\":\"\u{20ac}\", \"\u{1f600}\"\u{d} :\u{d}\"\u{1f600}zz\",\"A\":9223372036854775807},\"\\u0061a\"\u{d}:-4.25245480620",
+       "wrong 4 at 2, 1.3");
+  Case("\u{d}[\u{9}-4.989849969590516e-38\u{9},-1.78663120397367e-15",
+       "wrong 4 at 1, 1.2");
+  Case("{\"doc\":0,\"do\":[[\"'\\\\'\",1],[\"[1]\",1e300],[\"[0]\",[\u{9}{\u{9} \u{9}\"id\": \u{d}-7.594549197208949e-123\u{9},\u{a}\"b\"\u{d} :  \"\\u001F:\",\"nam\\u0065\"\u{d}:-1.3719605857172227e-59\u{9},\"\\\"\":\u{9}\"\",\u{9}\u{d}\"x y\":\u{9}\u{d}1.0714091621593177e-212}\u{a},{}]]]}",
+       "2 0\u{9}2 0\u{9}2 0\u{9}");
+  Case(" [ -1.932373560}440417e-1",
+       "wrong 4 at 15, 1.16");
+  Case("1E+2\u{d} ",
+       "1.1f1E+2=4059000000000000\u{9}1E+2\u{9}1E+2");
+  Case("{\"\\\\\"  : \u{d}\"\\u001F\"\u{a}}",
+       "1.1{\"\\\\\":1.2s\"\\u001f\"}\u{9}{\"\\\\\":\"\\u001f\"}\u{9}{\u{1}  \"\\\\\": \"\\u001f\"\u{1}}")
+END Cases4;
+
+PROCEDURE Cases5;
+BEGIN
+  Case("{\"doc\":\"\",\"do\":[[\"0\",[false,[\u{d}\u{a}],{}]],[\"b\",1e300],[\"\\\"\\ud83d\\ude00\\\"\",1.6134782025141932e-28]]}",
+       "2 \"\"\u{9}2 \"\"\u{9}2 \"\"\u{9}");
+  Case("\"\\u0031\u{7f},\"",
+       "1.1s\"1\\u007f,\"\u{9}\"1\u{7f},\"\u{9}\"1\u{7f},\"");
+  Case(" \u{9}[\u{10ffff}\\u000Az\"\u{d},{\u{d}\u{a}} ]",
+       "wrong 4 at 3, 1.4");
+  Case("[\"\"  ,\u{d}nul]\u{d}",
+       "wrong 4 at 10, 1.11");
+  Case("\"\\u007Az\"\u{9}",
+       "1.1szz\u{9}\"zz\"\u{9}\"zz\"");
+  Case("{\"\\\"\":\u{a}1e400\u{9},\"b\"\u{d}\u{d}:\u{d}\"\\u0000\u{20ac}\",\u{9}\u{a}\"A\"\u{a}:",
+       "wrong 4 at 0, 1.1");
+  Case("[[{\"A\"\u{d}:[\u{d}\"b:\u{20ac}\u{10ffff}\\n:\u{10ffff}\\n\"\u{d},\"\\u0000\\\\b\"\u{d}\u{a}]}],[ \u{9}true,{ \u{9}\u{9}\"k\u{2028}\":\u{d}{},\"'\"\u{d}\u{a}:1.79X6931348623157e308\u{9},\u{d}\"[0]\"\u{9} : [\u{9}\u{d}\"\"],\u{d}\u{d}\"\\u0069d\":[\u{d}8.057420402503873e-304,2.210111847838009e-118,\"bz\"\u{a}\u{d}],\"a\" :\u{9}\u{9}\"\\t\\\\\\u007F\\\"\\u2028\\u0000,\u{20ac}\"}\u{d}\u{a}, \"\\/\\u0000\"]\u{9}\u{d},\u{a} {\"'\":0.0\u{d}\u{d}}\u{9}] ",
+       "wrong 4 at 82, 3.6");
+  Case("{\"doc\":[\u{9}{}\u{d},\u{d}\u{9}[\u{d} []\u{a}\u{d}, {\u{d}\u{d}  \"\\u002d\":\"\\\\\\t\",\"id\"\u{d}\u{a}:\"\u{7f}\\\\\u{ffff}\"},[\u{d}\u{a} \"\\u003a\u{e9}b\\u002C\\u0061\\u00DF\u{feff}z\",null],\u{a}\u{9}\"\u{df}{\u{7f}\u{2028}\u{ffff}{\\u0000\u{1f600}\",{\"\u{e9}\":1e-400\u{d}\u{9}}]],\"do\":[[\"id\",1e300],[\"0.0\"],[\"\\\"\\\\\\\"\\\"[0]\",-1.4493131880805857e-27],[\"'0'\",[\u{a}\u{d}]],[\"\\\"\\\\\\\\\\\"\",-1.34730244800917e-149],[\"[1]\",true]]}",
+       "2 [{},[[],{\"-\":\"\\\\\\t\",\"id\":\"\u{7f}\\\\\u{ffff}\"},[\":\u{e9}b,a\u{df}\u{feff}z\",null],\"\u{df}{\u{7f}\u{2028}\u{ffff}{\\u0000\u{1f600}\",{\"\u{e9}\":1e-400}]]\u{9}2 [{},[[],{\"-\":\"\\\\\\t\",\"id\":\"\u{7f}\\\\\u{ffff}\"},[\":\u{e9}b,a\u{df}\u{feff}z\",null],\"\u{df}{\u{7f}\u{2028}\u{ffff}{\\u0000\u{1f600}\",{\"\u{e9}\":1e-400}]]\u{9}2 [{},[[],{\"-\":\"\\\\\\t\",\"id\":\"\u{7f}\\\\\u{ffff}\"},[\":\u{e9}b,a\u{df}\u{feff}z\",null],\"\u{df}{\u{7f}\u{2028}\u{ffff}{\\u0000\u{1f600}\",{\"\u{e9}\":1e-400}]]\u{9}2 [{},[[],{\"-\":\"\\\\\\t\",\"id\":\"\u{7f}\\\\\u{ffff}\"},[\":\u{e9}b,a\u{df}\u{feff}z\",null],\"\u{df}{\u{7f}\u{2028}\u{ffff}{\\u0000\u{1f600}\",{\"\u{e9}\":1e-400}]]\u{9}2 [{},[[],{\"-\":\"\\\\\\t\",\"id\":\"\u{7f}\\\\\u{ffff}\"},[\":\u{e9}b,a\u{df}\u{feff}z\",null],\"\u{df}{\u{7f}\u{2028}\u{ffff}{\\u0000\u{1f600}\",{\"\u{e9}\":1e-400}]]\u{9}0 [{},true]\u{9}");
+  Case("-1e400",
+       "1.1f-1e400!\u{9}-1e400\u{9}-1e400");
+  Case("\u{9}false",
+       "1.2false\u{9}false\u{9}false");
+  Case("{\"doc\":{\"\u{1f600}\":\u{a}false\u{9}\u{d},\"\\u0027\":\"\"\u{d}\u{9}},\"do\":[[\"'A'.\\\"[0]\\\"\",null],[\"\"],[\"\\\"\\ud83d\\ude00\\\"[0]\",1],[\"'a.b'.b\",-0],[\"\",true]]}",
+       "0 {\"\u{1f600}\":false,\"'\":\"\",\"A\":{\"[0]\":null}}\u{9}0 \u{9}0 {\"\u{1f600}\":[1]}\u{9}0 {\"\u{1f600}\":[1],\"a.b\":{\"b\":0}}\u{9}0 true\u{9}");
+  Case("[[\u{9}\"1\\u001f,1\\\\a\u{10ffff}\u{df}\" ,\"{\"],\"\"]\u{9}",
+       "1.1[1.2[1.4s\"1\\u001f,1\\\\a\u{10ffff}\u{df}\",1.22s\"{\"],1.27s\"\"]\u{9}[[\"1\\u001f,1\\\\a\u{10ffff}\u{df}\",\"{\"],\"\"]\u{9}[\u{1}  [\u{1}    \"1\\u001f,1\\\\a\u{10ffff}\u{df}\",\u{1}    \"{\"\u{1}  ],\u{1}  \"\"\u{1}]");
+  Case("[\u{d} \\u001f\\u00DF\u{2028}1\u{feff}a\\u0,000\u{7f}\"]\u{a}",
+       "wrong 4 at 3, 1.4");
+  Case(" \u{a}[\u{d}1E+2,[\u{9} 4.612770235848\\ud800506e-128,  [ \u{d}5.25495690531591e-113\u{a}\u{d}]\u{9},[\u{a}\u{d}[\u{9}\"\\/1\u{2028}\\u001F\\u20AC\\n\\/\\\"\"\u{9}]\u{d},\u{9}\u{d}[]]\u{9}]\u{a},{\"k\u{2028}\":\u{d}\" \u{e9}\\u0000\"}\u{d}]\u{a}\u{a}",
+       "wrong 4 at 26, 2.25");
+  Case("{\"doc\":false,\"do\":[[\"'\\n'.'\\\"'\\\"\\\\q\\\"\",1e300],[\"id.a\"],[\"\",1],[\"'id''\",[ \"z:\", 1.917940290520761e-124\u{a} ]],[\"[3]\",0.5]]}",
+       "3 false\u{9}2 false\u{9}0 1\u{9}3 1\u{9}2 1\u{9}");
+  Case("{\"doc\":null,\"do\":[[\"'\\u00e9'\"]]}",
+       "1 null\u{9}");
+  Case("{\"doc\":-4.022461203086304e-264,\"do\":[[\"name\"],[\"\\\"'\\\"\",\"x\"],[\"\\\"\\\\\\\\\\\".\\\"\\\\u000a\\\".\\\"a.b\\\"\"],[\"[0].a\",0.5],[\"a[3]\"],[\"[0].ab\"]]}",
+       "2 -4.022461203086304e-264\u{9}2 -4.022461203086304e-264\u{9}2 -4.022461203086304e-264\u{9}2 -4.022461203086304e-264\u{9}2 -4.022461203086304e-264\u{9}2 -4.022461203086304e-264\u{9}");
+  Case("{\"doc\":5.196627664055752e-30,\"do\":[[\"\",0.5],[\"id[0]\"],[\"[0]\",1E+2],[\"[0].0\",\"x\"]]}",
+       "0 0.5\u{9}2 0.5\u{9}2 0.5\u{9}2 0.5\u{9}");
+  Case("  {\u{9}\u{a}\"ab\"\u{9}: \"\"\u{a}}\u{9}\u{9}",
+       "1.3{ab:2.1s\"\"}\u{9}{\"ab\":\"\"}\u{9}{\u{1}  \"ab\": \"\"\u{1}}");
+  Case("false",
+       "1.1false\u{9}false\u{9}false");
+  Case("[\u{d}\u{a}\u{a}\u{9}1e400 \u{a},\u{a} false]",
+       "1.1[3.2f1e400!,5.2false]\u{9}[1e400,false]\u{9}[\u{1}  1e400,\u{1}  false\u{1}]");
+  Case("\u{a}[\u{a}\u{d}\"\u{ffff}\\u0000\",-0.0]\u{d} ",
+       "2.1[3.2s\"\u{ffff}\\u0000\",3.12f-0.0=8000000000000000]\u{9}[\"\u{ffff}\\u0000\",-0.0]\u{9}[\u{1}  \"\u{ffff}\\u0000\",\u{1}  -0.0\u{1}]");
+  Case("{\"doc\":null,\"do\":[[\"-.0\",\"\\t\u{2028}\"],[\"A.\\\"\\\"\"],[\"\\\"\\\\q\\\"\",\"z\u{feff},\u{feff}\\tb b\"],[\"\",-0.0],[\"\\\"\\\"[0][2]\"],[\"\\\"\\\\\\\\\\\"[0].\\\"\\u00e9\\\"\",1e300]]}",
+       "0 {\"-\":{\"0\":\"\\t\u{2028}\"}}\u{9}1 {\"-\":{\"0\":\"\\t\u{2028}\"}}\u{9}3 {\"-\":{\"0\":\"\\t\u{2028}\"}}\u{9}0 -0.0\u{9}2 -0.0\u{9}2 -0.0\u{9}");
+  Case("{\"doc\":{},\"do\":[[\"\\\"\\u00e9\\\"\"],[\"'k\\u2028'.'name'\",\"x\"],[\"[0].\\\"k\\\\u2028\\\"\",[\u{9}[ -9.441720903168976e-245  ,\"\u{20ac}\\/\",\" a\"\u{a},\" \u{2028}z\u{2028}\u{20ac}\u{1f600}\u{1f600}\\\"\"\u{a},\"\\/\"] ]]]}",
+       "1 {}\u{9}0 {\"k\u{2028}\":{\"name\":\"x\"}}\u{9}2 {\"k\u{2028}\":{\"name\":\"x\"}}\u{9}");
+  Case("\u{d}{\u{a}\u{d}\u{d}\"-\":[],\u{d}\"k\u{2028}\":{\u{a}\u{a}\"b\":null\u{d}\u{9},\"a\"\u{9}:\",\\u000a\u{e9}\",\"0\":\"\"},\"aa\":3.550235748425595e-151 \u{9},\"\u{e9}\":true ,\"\\u00a\":5e-324 }",
+       "wrong 4 at 106, 4.82");
+  Case("{\"doc\":[{}\u{a},\"\",true\u{d}],\"do\":[[\"\"],[\"\\\"[0]\\\".\\\"x y\\\".\\\"\\ud83d\\ude00\\\"\"]]}",
+       "0 \u{9}1 \u{9}");
+  Case(" \u{a}-7.567892952078292e-108",
+       "2.1f-7.567892952078292e-108=a9b1c60554fdcef2\u{9}-7.567892952078292e-108\u{9}-7.567892952078292e-108");
+  Case("\u{d}\u{d}-1e400",
+       "1.3f-1e400!\u{9}-1e400\u{9}-1e400");
+  Case("{\"doc\":[\u{a}{\u{a}\u{d}\"x y\" \u{a}:1e3,\"\\uD83D\\ude00\":\"\" \u{9},\"\":\u{d}\u{a}{},\u{9}\"ab\": \u{a}{  \"\\\"\":false}\u{a}\u{9},\"k\u{2028}\":\u{a}{}}],\"do\":[[\"\\\"x y\\\"\",[ \u{d}\u{9}1.4122989232475555e-148,\u{d}\"\\t\",\u{a}\u{9}[  9223372036854775807,\"/a\\\\1a\u{10ffff}\\tz\"]\u{d}\u{9},1e3,{\u{9}\"id\":\"\"\u{a},\"\u{e9}\"\u{a}: \"\", \u{a}\"a.b\"\u{9}\u{a}:\"/\u{10ffff}\u{7f}\"}\u{d}]]]}",
+       "2 [{\"x y\":1e3,\"\u{1f600}\":\"\",\"\":{},\"ab\":{\"\\\"\":false},\"k\u{2028}\":{}}]\u{9}");
+  Case(" \u{9}\"\\u0009\\n\"",
+       "1.3s\"\\u0009\\u000a\"\u{9}\"\\t\\n\"\u{9}\"\\t\\n\"");
+  Case("{\u{9}\"\\\"\":\u{9}\u{a}-922337206854775808 \u{d},\"0\"\u{a}\u{a}:{\u{d}\"\"\u{9} :\u{d}[\u{d} { \u{d}\"\\u0062\" \u{9}:\"\\u0000\\u0061\",\"\\u000a\" :\u{d}\"\"\u{a}\u{9}, \u{d}\"n\\u0061me\" \u{9}:\u{a}\"\u{10ffff}/\u{10ffff}\", \"aa\"\u{a} :\u{9}\",\u{df}\",\"\u{1f600}\"\u{9}:null}\u{a}]\u{a} ,\u{a} \"b\":\u{d}\u{a}true  }\u{d}}",
+       "1.1{\"\\\"\":1.3i-922337206854775808=-922337206854775808=c3a999999b1368e8,0:2.23{\"\":4.4[4.13{b:4.16s\"\\u0000a\",\"\\u000a\":4.42s\"\",name:5.5s\"\u{10ffff}/\u{10ffff}\",aa:6.8s\",\u{df}\",\"\u{1f600}\":7.9null}],b:10.2true}}\u{9}{\"\\\"\":-922337206854775808,\"0\":{\"\":[{\"b\":\"\\u0000a\",\"\\n\":\"\",\"name\":\"\u{10ffff}/\u{10ffff}\",\"aa\":\",\u{df}\",\"\u{1f600}\":null}],\"b\":true}}\u{9}{\u{1}  \"\\\"\": -922337206854775808,\u{1}  \"0\": {\u{1}    \"\": [\u{1}      {\u{1}        \"b\": \"\\u0000a\",\u{1}        \"\\n\": \"\",\u{1}        \"name\": \"\u{10ffff}/\u{10ffff}\",\u{1}        \"aa\": \",\u{df}\",\u{1}        \"\u{1f600}\": null\u{1}      }\u{1}    ],\u{1}    \"b\": true\u{1}  }\u{1}}");
+  Case("[[]\u{d},{\"\\\\\":\u{a}[],\"ab\":true,\u{d}\"a.b\"\u{9}:[\u{d}\u{9}]\u{9} ,\"k\u{2028}\":{},\"aa\":\u{d}\u{d}[\u{9}\u{9}-3.3838893560522137e-88 \u{d},{ \u{9}\"\\u0030\":5e-324,\"\\n\"\u{d}:\"\u{1f600}z\"\u{9}},[\",z\\u0020\"]]}]\u{a} ",
+       "1.1[1.2[],1.6{\"\\\\\":1.7[],ab:2.4true,\"a.b\":2.15[],\"k\\u2028\":2.29{},aa:2.37[2.47f-3.3838893560522137e-88=adc58a7bc5c6a251,2.73{0:2.76f5e-324=1,\"\\u000a\":2.92s\"\u{1f600}z\"},2.105[2.106s\",z \"]]}]\u{9}[[],{\"\\\\\":[],\"ab\":true,\"a.b\":[],\"k\u{2028}\":{},\"aa\":[-3.3838893560522137e-88,{\"0\":5e-324,\"\\n\":\"\u{1f600}z\"},[\",z \"]]}]\u{9}[\u{1}  [],\u{1}  {\u{1}    \"\\\\\": [],\u{1}    \"ab\": true,\u{1}    \"a.b\": [],\u{1}    \"k\u{2028}\": {},\u{1}    \"aa\": [\u{1}      -3.3838893560522137e-88,\u{1}      {\u{1}        \"0\": 5e-324,\u{1}        \"\\n\": \"\u{1f600}z\"\u{1}      },\u{1}      [\u{1}        \",z \"\u{1}      ]\u{1}    ]\u{1}  }\u{1}]");
+  Case("{\"doc\":-9223372036854775809,\"do\":[[\"0\",\"\\t\"],[\"id[0]\",5e-324]]}",
+       "2 -9223372036854775809\u{9}2 -9223372036854775809\u{9}");
+  Case("{\u{9}\u{d}\u{a}\u{d}\"\\\\\":\u{d}\u{a}nu",
+       "wrong 4 at 12, 3.1");
+  Case("{\u{a}\u{d}\"ab\":\u{9}\u{a}\"\\u0000,\u{20ac}\"\u{a}, \"\\\"\" \u{9}:\"\",\"\\\\\":null\u{9}\u{d},\"\\u0061.b\"\u{d}:\"\u{ffff},\" \u{d}, \"c\"\u{d}:\"\\\"\u{2028}z\\u00DF\\u001F{\\tz\"} ",
+       "1.1{ab:2.2s\"\\u0000,\u{20ac}\",\"\\\"\":4.3s\"\",\"\\\\\":4.13null,\"a.b\":4.25s\"\u{ffff},\",c:4.45s\"\\\"\\u2028z\u{df}\\u001f{\\u0009z\"}\u{9}{\"ab\":\"\\u0000,\u{20ac}\",\"\\\"\":\"\",\"\\\\\":null,\"a.b\":\"\u{ffff},\",\"c\":\"\\\"\u{2028}z\u{df}\\u001f{\\tz\"}\u{9}{\u{1}  \"ab\": \"\\u0000,\u{20ac}\",\u{1}  \"\\\"\": \"\",\u{1}  \"\\\\\": null,\u{1}  \"a.b\": \"\u{ffff},\",\u{1}  \"c\": \"\\\"\u{2028}z\u{df}\\u001f{\\tz\"\u{1}}");
+  Case("\u{d}\u{a}{ \"\u{e9}\":\"/\\u001f\u{7f} {euDBFF\\uDF?Fb\\t\",\"A\":\"\\\"\u{2028}\\u0009\"\u{9} }",
+       "wrong 4 at 30, 2.28");
+  Case("{\"doc\":true,\"do\":[[\"\",1e300],[\"\",-0.0],[\"aa.ab\"]]}",
+       "0 1e300\u{9}0 -0.0\u{9}2 -0.0\u{9}");
+  Case("{\"a.\\u0062\":\"\u{e9}\\n\"}\u{a} ",
+       "1.1{\"a.b\":1.2s\"\u{e9}\\u000a\"}\u{9}{\"a.b\":\"\u{e9}\\n\"}\u{9}{\u{1}  \"a.b\": \"\u{e9}\\n\"\u{1}}");
+  Case("{\"doc\":true,\"do\":[[\"[1][2]\"]]}",
+       "2 true\u{9}");
+  Case("nan\u{a}[true,\u{a}\u{d}true]",
+       "wrong 4 at 1, 1.2");
+  Case("{\"doc\":-2.392406300272201e-291,\"do\":[[\"\\\"k\\\\u2028\\\"[x]\"],[\"A\",\"\u{feff}{\\\"\\u0000z:\u{ffff}\\u0062\"],[\"[1].0.\\\"\\ud83d\\ude00\\\"\",null],[\"\"],[\"\\\"\\u00e9\\\"\",null]]}",
+       "3 -2.392406300272201e-291\u{9}2 -2.392406300272201e-291\u{9}2 -2.392406300272201e-291\u{9}0 \u{9}0 {\"\u{e9}\":null}\u{9}");
+  Case(" [\"\u{10ffff}\\\":\\t,\u{ffff}\u{20ac}\\uffff\",\"\u{20ac}{\u{e9}\u{7f}\\u000A\u{1f600}",
+       "wrong 4 at 27, 1.21");
+  Case(" -9223{372036854775",
+       "wrong 4 at 6, 1.7");
+  Case("0.1e1",
+       "1.1f0.1e1=3ff0000000000000\u{9}0.1e1\u{9}0.1e1");
+  Case(" {\"'\":\u{9}\"\u{ffff}\\u001f\"\u{a}\u{a},\u{a}\"a\\u002Eb\": \u{9}\"\\\"\\u0000\\u0000\\t\\\"\\udbff\\udfff\u{1f600}\\\"\",\u{9} \"\u{1f600}\": \"b\\u0000\"\u{9}}",
+       "1.2{\"'\":1.3s\"\u{ffff}\\u001f\",\"a.b\":4.1s\"\\\"\\u0000\\u0000\\u0009\\\"\u{10ffff}\u{1f600}\\\"\",\"\u{1f600}\":4.52s\"b\\u0000\"}\u{9}{\"'\":\"\u{ffff}\\u001f\",\"a.b\":\"\\\"\\u0000\\u0000\\t\\\"\u{10ffff}\u{1f600}\\\"\",\"\u{1f600}\":\"b\\u0000\"}\u{9}{\u{1}  \"'\": \"\u{ffff}\\u001f\",\u{1}  \"a.b\": \"\\\"\\u0000\\u0000\\t\\\"\u{10ffff}\u{1f600}\\\"\",\u{1}  \"\u{1f600}\": \"b\\u0000\"\u{1}}");
+  Case("{\u{9}\u{9}\"A\"\u{9}:\u{9}3.0E0,\"id\":true,\"\\u000A\" \u{9}:\"\"",
+       "wrong 4 at 0, 1.1");
+  Case("[\u{9}\u{a}\"\\u007A\\\"1\\\\\\u0000bb\\/\",\u{a}\"\",\u{d}\",:\",\":\u{df}\u{1f600}\"\u{d}\u{d},\"\u{1f600}1a\"]",
+       "1.1[2.1s\"z\\\"1\\\\\\u0000bb/\",3.1s\"\",3.5s\",:\",3.10s\":\u{df}\u{1f600}\",3.18s\"\u{1f600}1a\"]\u{9}[\"z\\\"1\\\\\\u0000bb/\",\"\",\",:\",\":\u{df}\u{1f600}\",\"\u{1f600}1a\"]\u{9}[\u{1}  \"z\\\"1\\\\\\u0000bb/\",\u{1}  \"\",\u{1}  \",:\",\u{1}  \":\u{df}\u{1f600}\",\u{1}  \"\u{1f600}1a\"\u{1}]");
+  Case("{\"doc\":[ -3.761352057774192e-226,5.989800239002594e-17 \u{9}],\"do\":[[\"[1].A[3]\",{\u{d}\u{d}\u{9}\"[0]\": {  }\u{d}\u{a}}],[\"[2][5]\",1]]}",
+       "2 [-3.761352057774192e-226,5.989800239002594e-17]\u{9}1 [-3.761352057774192e-226,5.989800239002594e-17]\u{9}");
+  Case("{\"doc\":false,\"do\":[[\"\"]]}",
+       "0 \u{9}");
+  Case("{\"name\":-2.534176222638547e-249\u{9}\u{9},\"-\" :{ \u{d}\u{9}\"0\":4.450960602863908e-295} \u{a},\"a\":\"\u{feff}\",\"a.b\": \"\\n\u{10ffff}\" \u{9},\u{a}\"\\\"\"\u{d}\u{9}:\u{a}null\u{9}}",
+       "1.1{name:1.2f-2.534176222638547e-249=8c5224ddaa37c503,-:1.35{0:1.44f4.450960602863908e-295=2d23176a62865b5},a:2.2s\"\\ufeff\",\"a.b\":2.10s\"\\u000a\u{10ffff}\",\"\\\"\":3.1null}\u{9}{\"name\":-2.534176222638547e-249,\"-\":{\"0\":4.450960602863908e-295},\"a\":\"\u{feff}\",\"a.b\":\"\\n\u{10ffff}\",\"\\\"\":null}\u{9}{\u{1}  \"name\": -2.534176222638547e-249,\u{1}  \"-\": {\u{1}    \"0\": 4.450960602863908e-295\u{1}  },\u{1}  \"a\": \"\u{feff}\",\u{1}  \"a.b\": \"\\n\u{10ffff}\",\u{1}  \"\\\"\": null\u{1}}")
+END Cases5;
+
+PROCEDURE Cases6;
+BEGIN
+  Case("-4.754907453534338e-",
+       "wrong 4 at 0, 1.1");
+  Case("{\"doc\":-1.440791860303491e-25,\"do\":[[\"\\\"\\\\\\\"\\\"[1]\",-9.86881213344271e-195],[\"\",{\u{a}\"b\":\u{a}\u{d}[\"\",\"\u{1f600}\" \u{d},\"\" ,\"\",\"\u{ffff}:\"\u{9}]}],[\"[0][3]\",[\u{a}\u{a}]]]}",
+       "2 -1.440791860303491e-25\u{9}0 {\"b\":[\"\",\"\u{1f600}\",\"\",\"\",\"\u{ffff}:\"]}\u{9}2 {\"b\":[\"\",\"\u{1f600}\",\"\",\"\",\"\u{ffff}:\"]}\u{9}");
+  Case("false",
+       "1.1false\u{9}false\u{9}false");
+  Case("\u{d}\"\u{e9}\u{df}\\u0000\" ",
+       "1.2s\"\u{e9}\u{df}\\u0000\"\u{9}\"\u{e9}\u{df}\\u0000\"\u{9}\"\u{e9}\u{df}\\u0000\"");
+  Case("{\"doc\":\"\u{feff}\",\"do\":[[\"\\\"a.b\\\"[1]\\\"\\\\q\\\"\",null],[\"aa.0.ab\",0.5],[\"\",-1.932843298460997e-217],[\"[5][0]\"],[\"c.0\"]]}",
+       "3 \"\u{feff}\"\u{9}2 \"\u{feff}\"\u{9}0 -1.932843298460997e-217\u{9}2 -1.932843298460997e-217\u{9}2 -1.932843298460997e-217\u{9}");
+  Case("{\"doc\":{\u{d}\"a.b\"\u{a}:\u{d}\"\\u000az1\u{e9}\\u001f,:\u{ffff}\"\u{a}\u{d}},\"do\":[[\"\",[\u{d}\u{d}]]]}",
+       "0 []\u{9}");
+  Case("{\"doc\":[  \u{d}null,{\"\\u0062\":\u{9}\u{9}[\"\\\\\u{feff}\u{20ac}\"\u{9},\"\",\u{a}\u{a}\"\u{10ffff}\\u000A\\u000A\"]\u{a}\u{9},\"\\\"\":\u{a}{\"\\u0041\":\"b\",\"k\u{2028}\"\u{9}: \"\u{e9}\\u001fz\",\"0\"\u{d}: \u{9}\"\\\\\u{feff}\\\"\" \u{a}},\"name\":\"\"},\"\"],\"do\":[[\"[3]\",[ \u{9}5e-324]],[\"name\",true],[\"\\\"[0]\\\".'A'.name\",1],[\"\\\"x y\\\"\",0.5],[\"\\\"[0]\\\"[2]\"],[\"[5][3]'\",\"x\"]]}",
+       "0 [null,{\"b\":[\"\\\\\u{feff}\u{20ac}\",\"\",\"\u{10ffff}\\n\\n\"],\"\\\"\":{\"A\":\"b\",\"k\u{2028}\":\"\u{e9}\\u001fz\",\"0\":\"\\\\\u{feff}\\\"\"},\"name\":\"\"},\"\",[5e-324]]\u{9}2 [null,{\"b\":[\"\\\\\u{feff}\u{20ac}\",\"\",\"\u{10ffff}\\n\\n\"],\"\\\"\":{\"A\":\"b\",\"k\u{2028}\":\"\u{e9}\\u001fz\",\"0\":\"\\\\\u{feff}\\\"\"},\"name\":\"\"},\"\",[5e-324]]\u{9}2 [null,{\"b\":[\"\\\\\u{feff}\u{20ac}\",\"\",\"\u{10ffff}\\n\\n\"],\"\\\"\":{\"A\":\"b\",\"k\u{2028}\":\"\u{e9}\\u001fz\",\"0\":\"\\\\\u{feff}\\\"\"},\"name\":\"\"},\"\",[5e-324]]\u{9}2 [null,{\"b\":[\"\\\\\u{feff}\u{20ac}\",\"\",\"\u{10ffff}\\n\\n\"],\"\\\"\":{\"A\":\"b\",\"k\u{2028}\":\"\u{e9}\\u001fz\",\"0\":\"\\\\\u{feff}\\\"\"},\"name\":\"\"},\"\",[5e-324]]\u{9}2 [null,{\"b\":[\"\\\\\u{feff}\u{20ac}\",\"\",\"\u{10ffff}\\n\\n\"],\"\\\"\":{\"A\":\"b\",\"k\u{2028}\":\"\u{e9}\\u001fz\",\"0\":\"\\\\\u{feff}\\\"\"},\"name\":\"\"},\"\",[5e-324]]\u{9}3 [null,{\"b\":[\"\\\\\u{feff}\u{20ac}\",\"\",\"\u{10ffff}\\n\\n\"],\"\\\"\":{\"A\":\"b\",\"k\u{2028}\":\"\u{e9}\\u001fz\",\"0\":\"\\\\\u{feff}\\\"\"},\"name\":\"\"},\"\",[5e-324]]\u{9}");
+  Case("3.847366541888195e-102\u{a}\u{d}",
+       "1.1f3.847366541888195e-102=2ae13bf704f719ef\u{9}3.847366541888195e-102\u{9}3.847366541888195e-102");
+  Case("{\"doc\":[1.2081894766703214e-64,-2.2553113795806512e-154 \u{a},\u{d}[\u{9} null\u{a},\u{a}\u{9}1e-2], \u{a}{\"A\": \u{a}\"\",\u{d}\"\":\u{9}\u{d}[],\"\\u005B0]\" \u{d}:1e400,\"id\":[\u{9}\u{9}null  ,\"\\n\\u002C\" \u{9}],\"a.b\":\u{a}\"\\uFFFF\"\u{9} }\u{d},[]\u{9}\u{9}],\"do\":[[\"aa[2].a\",true],[\"[0].'name'[2]\",0.0]]}",
+       "2 [1.2081894766703214e-64,-2.2553113795806512e-154,[null,1e-2],{\"A\":\"\",\"\":[],\"[0]\":1e400,\"id\":[null,\"\\n,\"],\"a.b\":\"\u{ffff}\"},[]]\u{9}2 [1.2081894766703214e-64,-2.2553113795806512e-154,[null,1e-2],{\"A\":\"\",\"\":[],\"[0]\":1e400,\"id\":[null,\"\\n,\"],\"a.b\":\"\u{ffff}\"},[]]\u{9}");
+  Case("{\"doc\":[\u{9}\"\u{20ac}\u{df}b\\\\\u{ffff}\u{df}\\u0061\\t\" ,0.1\u{9},-9223372036854775809\u{9},\"\\\"\u{20ac}\u{2028}\", [[\"\\u0062,\\\"\"],{}] ],\"do\":[[\"c[0]\\\"\",{\u{d}\u{9} \"a\"\u{a}:{\"aa\"\u{a}\u{a}:\":1\"\u{a}}}]]}",
+       "3 [\"\u{20ac}\u{df}b\\\\\u{ffff}\u{df}a\\t\",0.1,-9223372036854775809,\"\\\"\u{20ac}\u{2028}\",[[\"b,\\\"\"],{}]]\u{9}");
+  Case("false \u{d}",
+       "1.1false\u{9}false\u{9}false");
+  Case("\"\u{7f}\"\u{d}\u{feff}",
+       "wrong 4 at 4, 1.5");
+  Case("{\u{9}\"-\"\u{9}:\u{a}\u{d}[\u{d}\u{9}\"\\u001f\",6.341914105919318e-165]}",
+       "1.1{-:1.3[2.5s\"\\u001f\",2.14f6.341914105919318e-165=1dd75f89507b32b4]}\u{9}{\"-\":[\"\\u001f\",6.341914105919318e-165]}\u{9}{\u{1}  \"-\": [\u{1}    \"\\u001f\",\u{1}    6.341914105919318e-165\u{1}  ]\u{1}}");
+  Case("2.4285676719992873e-99 \u{a}",
+       "1.1f2.4285676719992873e-99=2b753f5f260d6970\u{9}2.4285676719992873e-99\u{9}2.4285676719992873e-99");
+  Case("[\u{a}\u{a}\u{a}\u{d}[\"\\\"\u{20ac}\\u0062\"\\\"\",\u{d}\"\u{7f}\\u0009\",123456789012345678901234567890,1e-2],[]]\u{a} ",
+       "wrong 4 at 19, 4.14");
+  Case("\u{a}[\u{a} { \"aa\":\"\\u000A\\u001F\"},{\u{a}\"b\"\u{9}:\u{a}\u{a}-0.0\u{9} ,\u{d}\"ab\": \u{9}\"\u{7f}\"\u{9}\u{a},\u{d}\u{9}\"\\\\\":\u{a}\"\",\u{9}\"\\u00E9\"\u{d}\u{a}:\"\\u0000 \u{10ffff}\"\u{d},\"\\u006eame\"\u{9}:\"b\"\u{d}\u{a}} ,\u{d} {\"\u{1f600}\"\u{9}\u{a}: \"\u{20ac}:\"}]\u{d}\u{9}",
+       "2.1[3.2{aa:3.4s\"\\u000a\\u001f\"},3.25{b:4.1f-0.0=8000000000000000,ab:6.9s\"\\u007f\",\"\\\\\":7.4s\"\",\"\u{e9}\":8.5s\"\\u0000 \u{10ffff}\",name:9.14sb},10.6{\"\u{1f600}\":10.7s\"\u{20ac}:\"}]\u{9}[{\"aa\":\"\\n\\u001f\"},{\"b\":-0.0,\"ab\":\"\u{7f}\",\"\\\\\":\"\",\"\u{e9}\":\"\\u0000 \u{10ffff}\",\"name\":\"b\"},{\"\u{1f600}\":\"\u{20ac}:\"}]\u{9}[\u{1}  {\u{1}    \"aa\": \"\\n\\u001f\"\u{1}  },\u{1}  {\u{1}    \"b\": -0.0,\u{1}    \"ab\": \"\u{7f}\",\u{1}    \"\\\\\": \"\",\u{1}    \"\u{e9}\": \"\\u0000 \u{10ffff}\",\u{1}    \"name\": \"b\"\u{1}  },\u{1}  {\u{1}    \"\u{1f600}\": \"\u{20ac}:\"\u{1}  }\u{1}]");
+  Case("{\u{a}\"A\":1E+2,\u{9}\u{a}\"\\u006b\u{2028}\" \u{d}:\u{a}{\u{9}\u{9}\"'\"\u{d}:-1e400, \u{d}\"\"\u{9}\u{a}:{\u{9} \"\\u0061b\":\u{d}-9223372036854775808\u{9}}}}",
+       "1.1{A:2.1f1E+2=4059000000000000,\"k\\u2028\":3.1{\"'\":4.4f-1e400!,\"\":4.18{ab:5.5i-9223372036854775808=-9223372036854775808=c3e0000000000000}}}\u{9}{\"A\":1E+2,\"k\u{2028}\":{\"'\":-1e400,\"\":{\"ab\":-9223372036854775808}}}\u{9}{\u{1}  \"A\": 1E+2,\u{1}  \"k\u{2028}\": {\u{1}    \"'\": -1e400,\u{1}    \"\": {\u{1}      \"ab\": -9223372036854775808\u{1}    }\u{1}  }\u{1}}");
+  Case("false\u{d}",
+       "1.1false\u{9}false\u{9}false");
+  Case("\u{a}[\u{a}\u{d}\"\\u0062\\u0000\"\u{a},\"\"\u{9}\u{a},\"\",true,\"\\u2028\\\\\u{feff}\"\u{d}\u{a}]",
+       "2.1[3.2s\"b\\u0000\",4.2s\"\",5.2s\"\",5.5true,5.10s\"\\u2028\\\\\\ufeff\"]\u{9}[\"b\\u0000\",\"\",\"\",true,\"\u{2028}\\\\\u{feff}\"]\u{9}[\u{1}  \"b\\u0000\",\u{1}  \"\",\u{1}  \"\",\u{1}  true,\u{1}  \"\u{2028}\\\\\u{feff}\"\u{1}]");
+  Case("\u{d}\u{9}{\u{a}\"ab\"\u{d}:{\u{d}\u{9}\"a\\u0061\"\u{a}:\"\"\u{a}} \u{9},\"[0]\":\u{d}[]}\u{9}",
+       "1.3{ab:2.1{aa:2.10s\"\"},\"[0]\":4.5[]}\u{9}{\"ab\":{\"aa\":\"\"},\"[0]\":[]}\u{9}{\u{1}  \"ab\": {\u{1}    \"aa\": \"\"\u{1}  },\u{1}  \"[0]\": []\u{1}}");
+  Case("[\u{a}\"z\",\u{a}\u{d}1.0329749625489281e-110]",
+       "1.1[2.1sz,3.2f1.0329749625489281e-110=2918d7936f5c5a19]\u{9}[\"z\",1.0329749625489281e-110]\u{9}[\u{1}  \"z\",\u{1}  1.0329749625489281e-110\u{1}]");
+  Case("{\"i\\u0064\":\u{9}[1e-400,\u{d}\u{d}12,{\"\\u006B\\u2028\":\"\\\\\\n\\uFEFF\",\u{a}\u{9}\"a.b\":true} \u{d},5.7772157802501666e-272 ,-4.9552146100959756e-14\u{a}],\"\"  :0.1}",
+       "1.1{id:1.2[1.14f1e-400!,1.23i12=12=4028000000000000,1.26{\"k\\u2028\":1.27s\"\\\\\\u000a\\ufeff\",\"a.b\":2.2true},2.16f5.7772157802501666e-272=79f40d2836d92aa,2.41f-4.9552146100959756e-14=bd2be53783cd8883],\"\":3.3f0.1=3fb999999999999a}\u{9}{\"id\":[1e-400,12,{\"k\u{2028}\":\"\\\\\\n\u{feff}\",\"a.b\":true},5.7772157802501666e-272,-4.9552146100959756e-14],\"\":0.1}\u{9}{\u{1}  \"id\": [\u{1}    1e-400,\u{1}    12,\u{1}    {\u{1}      \"k\u{2028}\": \"\\\\\\n\u{feff}\",\u{1}      \"a.b\": true\u{1}    },\u{1}    5.7772157802501666e-272,\u{1}    -4.9552146100959756e-14\u{1}  ],\u{1}  \"\": 0.1\u{1}}");
+  Case("[\"\u{feff}\" \u{a},\u{d}\u{9}\"\\n\",\"\\\\\\u00001\"\u{d} ]\u{9}\u{a}",
+       "1.1[1.2s\"\\ufeff\",2.4s\"\\u000a\",2.9s\"\\\\\\u00001\"]\u{9}[\"\u{feff}\",\"\\n\",\"\\\\\\u00001\"]\u{9}[\u{1}  \"\u{feff}\",\u{1}  \"\\n\",\u{1}  \"\\\\\\u00001\"\u{1}]");
+  Case("{ \"\\\\\": [\u{d}\u{d}{\"i\\u0064\":1.1460195485631255e-251,\"a.b\":[] ,\u{d} \"[\\u0030]\":\u{a}\u{a}{\u{a}},\"\":-6.1834433954094914e-257\u{9},\"\\\"\"\u{a}:null \u{9}}]} ",
+       "1.1{\"\\\\\":1.3[1.12{id:1.13f1.1460195485631255e-251=bd50159c47bf2a1,\"a.b\":1.47[],\"[0]\":1.59{},\"\":4.3f-6.1834433954094914e-257=8abdb5d49c37f9d5,\"\\\"\":4.32null}]}\u{9}{\"\\\\\":[{\"id\":1.1460195485631255e-251,\"a.b\":[],\"[0]\":{},\"\":-6.1834433954094914e-257,\"\\\"\":null}]}\u{9}{\u{1}  \"\\\\\": [\u{1}    {\u{1}      \"id\": 1.1460195485631255e-251,\u{1}      \"a.b\": [],\u{1}      \"[0]\": {},\u{1}      \"\": -6.1834433954094914e-257,\u{1}      \"\\\"\": null\u{1}    }\u{1}  ]\u{1}}");
+  Case("0.1eInfinity\u{9} ",
+       "wrong 4 at 4, 1.5");
+  Case(" 6.418803035122213e-170\u{9}",
+       "1.2f6.418803035122213e-170=1ccf01d35e5719d9\u{9}6.418803035122213e-170\u{9}6.418803035122213e-170");
+  Case("[[\" \"],[ \u{a}true,\"b\" \u{d}, \"\\\"a\\u20AC\"]]",
+       "1.1[1.2[1.3s\" \"],1.8[2.1true,2.6sb,2.13s\"\\\"a\u{20ac}\"]]\u{9}[[\" \"],[true,\"b\",\"\\\"a\u{20ac}\"]]\u{9}[\u{1}  [\u{1}    \" \"\u{1}  ],\u{1}  [\u{1}    true,\u{1}    \"b\",\u{1}    \"\\\"a\u{20ac}\"\u{1}  ]\u{1}]");
+  Case("{\"\\u006Eam\\u0065\"\u{9}\u{9}:0e999999999999\u{a},\"\u{e9}\":\u{a}0e999999999999 ,  \"\\\\\":{ \u{9}\"b\" :\u{d} \"\\u0061\",\"'\":{ \u{9} \"'\" :\u{a}\u{a}[\",\" ,true\u{a}\u{d},\u{9}\u{9}\"\u{10ffff}\\u007F\\u0009\",\u{9}\u{9}\"\",\"\u{df}\u{2028}\u{ffff}1:\\ud83d\\uDE00\u{df}\u{7f}\"]},\u{d}\"A\":\u{d}-1.5532390237274723e-88,\"x y\":[\u{9}]\u{a} ,\"[\\u0030]\"\u{a}:{",
+       "wrong 4 at 222, 8.2");
+  Case(" {\u{d} \"x y\"\u{9}:\"\\u007B\\/\\\\\" \u{d}, \u{a}\"c\" :[\"\u{ffff}\\/\u{e9}\u{e9}\u{7f}\u{df}b \" ], \u{a}\"'\": \u{9}\"\u{1f600}\\u007A\\u0000,\u{feff}\\u001f\u{e9}{\"}\u{a}",
+       "1.2{\"x y\":1.5s\"{/\\\\\",c:2.1[2.7s\"\u{ffff}/\u{e9}\u{e9}\\u007f\u{df}b \"],\"'\":3.1s\"\u{1f600}z\\u0000,\\ufeff\\u001f\u{e9}{\"}\u{9}{\"x y\":\"{/\\\\\",\"c\":[\"\u{ffff}/\u{e9}\u{e9}\u{7f}\u{df}b \"],\"'\":\"\u{1f600}z\\u0000,\u{feff}\\u001f\u{e9}{\"}\u{9}{\u{1}  \"x y\": \"{/\\\\\",\u{1}  \"c\": [\u{1}    \"\u{ffff}/\u{e9}\u{e9}\u{7f}\u{df}b \"\u{1}  ],\u{1}  \"'\": \"\u{1f600}z\\u0000,\u{feff}\\u001f\u{e9}{\"\u{1}}");
+  Case(" { \u{9}\u{a}\"aa\":1e3,\"x y\" \u{9}:0e999999999999,\u{9} \"id\"\u{9}\u{9}:\"z\\uD83D\\ude00\",\"a.b\"\u{d}:\u{9}\"\"\u{d}\u{a},\"\\n\":{}}",
+       "1.2{aa:2.1f1e3=408f400000000000,\"x y\":2.10f0e999999999999=0,id:2.35s\"z\u{1f600}\",\"a.b\":2.58s\"\",\"\\u000a\":3.2{}}\u{9}{\"aa\":1e3,\"x y\":0e999999999999,\"id\":\"z\u{1f600}\",\"a.b\":\"\",\"\\n\":{}}\u{9}{\u{1}  \"aa\": 1e3,\u{1}  \"x y\": 0e999999999999,\u{1}  \"id\": \"z\u{1f600}\",\u{1}  \"a.b\": \"\",\u{1}  \"\\n\": {}\u{1}}");
+  Case("5e-32",
+       "1.1f5e-32=397039d665896880\u{9}5e-32\u{9}5e-32");
+  Case("[\u{a}\u{d}true, \u{a}\"\u{20ac}{\u{1f600}\",5.3828865541252455e-306]",
+       "1.1[2.2true,3.1s\"\u{20ac}{\u{1f600}\",3.7f5.3828865541252455e-306=8e3d6c2d1b562d]\u{9}[true,\"\u{20ac}{\u{1f600}\",5.3828865541252455e-306]\u{9}[\u{1}  true,\u{1}  \"\u{20ac}{\u{1f600}\",\u{1}  5.3828865541252455e-306\u{1}]");
+  Case("{\u{a}\"name\":\"\"\u{d},\"[\\u0030\\u005d\": \"\u{2028}z\u{1f600}\\u0000\u{2028}z{a\" ,\u{9}\u{d}\"\\\\\"\u{a}:\"1 \\/\"}",
+       "1.1{name:2.1s\"\",\"[0]\":2.12s\"\\u2028z\u{1f600}\\u0000\\u2028z{a\",\"\\\\\":2.48s\"1 /\"}\u{9}{\"name\":\"\",\"[0]\":\"\u{2028}z\u{1f600}\\u0000\u{2028}z{a\",\"\\\\\":\"1 /\"}\u{9}{\u{1}  \"name\": \"\",\u{1}  \"[0]\": \"\u{2028}z\u{1f600}\\u0000\u{2028}z{a\",\u{1}  \"\\\\\": \"1 /\"\u{1}}");
+  Case("\"\\\\\u{7f}\\t\"",
+       "1.1s\"\\\\\\u007f\\u0009\"\u{9}\"\\\\\u{7f}\\t\"\u{9}\"\\\\\u{7f}\\t\"");
+  Case("  true\u{a}",
+       "1.3true\u{9}true\u{9}true");
+  Case("  [[1E+2]\u{9},\"\\u001f\",{ \"\\u0078 \\u0079\":[]\u{a}}]",
+       "1.3[1.4[1.5f1E+2=4059000000000000],1.12s\"\\u001f\",1.21{\"x y\":1.23[]}]\u{9}[[1E+2],\"\\u001f\",{\"x y\":[]}]\u{9}[\u{1}  [\u{1}    1E+2\u{1}  ],\u{1}  \"\\u001f\",\u{1}  {\u{1}    \"x y\": []\u{1}  }\u{1}]");
+  Case(" \"\u{20ac}\"",
+       "1.2s\"\u{20ac}\"\u{9}\"\u{20ac}\"\u{9}\"\u{20ac}\"");
+  Case("{\"\u{1f600}\":\u{a}\u{d}0.0}",
+       "1.1{\"\u{1f600}\":1.2f0.0=0}\u{9}{\"\u{1f600}\":0.0}\u{9}{\u{1}  \"\u{1f600}\": 0.0\u{1}}");
+  Case("12345678901345678901234567890\u{a} ",
+       "1.1i12345678901345678901234567890!=45c3f20d992424c4\u{9}12345678901345678901234567890\u{9}12345678901345678901234567890");
+  Case("{\"doc\":0.0,\"do\":[[\"a.\\\"\\\\\\\"\\\"\"],[\"[0]\",true],[\"\",{\"\u{e9}\":\u{d} [-4.086807140170334e-93,\u{9}\u{d}\"\\n\u{10ffff}\\u007A\", \"a\u{e9}\"],\"x y\":-1e400\u{9}\u{9}}],[\"[3][1]\",\"x\"],[\"[0].'b'\"]]}",
+       "2 0.0\u{9}2 0.0\u{9}0 {\"\u{e9}\":[-4.086807140170334e-93,\"\\n\u{10ffff}z\",\"a\u{e9}\"],\"x y\":-1e400}\u{9}2 {\"\u{e9}\":[-4.086807140170334e-93,\"\\n\u{10ffff}z\",\"a\u{e9}\"],\"x y\":-1e400}\u{9}2 {\"\u{e9}\":[-4.086807140170334e-93,\"\\n\u{10ffff}z\",\"a\u{e9}\"],\"x y\":-1e400}\u{9}");
+  Case("{\"c\"\u{a}\u{a}: \u{9}false\u{a}\u{a},\"0\"\u{d}:\u{d}\"\"}",
+       "1.1{c:1.2false,0:5.2s\"\"}\u{9}{\"c\":false,\"0\":\"\"}\u{9}{\u{1}  \"c\": false,\u{1}  \"0\": \"\"\u{1}}");
+  Case("{\"doc\":true,\"do\":[[\"[1].\\\"a.b\\\"\",\"\\u001f\u{2028}\"],[\"\\\"\\\\\\\"\\\"\"],[\"\",-0.0],[\"\",{\u{a}\u{d}\"a\\u002Eb\":[ \u{a}\"z\\u00e9\"\u{a},\"\\u00e9:\"\u{d},\"\" ]\u{d},\u{9}\u{9}\"\\\\\":\u{9}[\"\",null],\u{9}\u{a}\"c\"\u{9} :\u{9}\u{a}null,\"\\u0078 y\":{\u{a}\u{a}},\u{d} \"id\"\u{d}:\"\\u000a\u{e9}\"}],[\"[0]\",{\u{9}\u{a}\u{a}\"'\": \u{9}[ null,\"\u{df}\\udbff\\udfff\\u00e9\", true],\"\\\"\"\u{9}:\u{d}{\u{a} },\"[0]\" :[  ]\u{9}\u{d}}]]}",
+       "2 true\u{9}2 true\u{9}0 -0.0\u{9}0 {\"a.b\":[\"z\u{e9}\",\"\u{e9}:\",\"\"],\"\\\\\":[\"\",null],\"c\":null,\"x y\":{},\"id\":\"\\n\u{e9}\"}\u{9}2 {\"a.b\":[\"z\u{e9}\",\"\u{e9}:\",\"\"],\"\\\\\":[\"\",null],\"c\":null,\"x y\":{},\"id\":\"\\n\u{e9}\"}\u{9}");
+  Case("\u{9} 4.61434333735225e-278\u{a}\u{d}",
+       "1.3f4.61434333735225e-278=65a2cc9a41b45d5\u{9}4.61434333735225e-278\u{9}4.61434333735225e-278");
+  Case("{\"doc\":{\u{a}\u{d}\"\u{1f600}\"\u{a}:{\"\":\"1\u{2028}\u{feff}\"}\u{9},\"\\\\\"\u{9}\u{a}:-0 \u{a},\u{a}\"0\"\u{d}\u{d}:\u{9}[{\"\u{1f600}\"\u{d} :\"\\\"\\\\\"\u{d}\u{d}},\u{d}\u{a}[]]},\"do\":[[\"[1]\",{\"k\u{2028}\"\u{9}:\u{a}\u{d}{\u{d}\"A\":\"b\"}\u{a}\u{9},\"A\":\u{a}\u{d}\"\",\u{d}\"\u{1f600}\":\u{a}\"\u{feff}\\u0000\u{7f}\u{df}\\u00DF\\u000a{1\"}],[\"ab.0\"],[\"a\",[\u{9}false,[\u{d}\u{a}-2.2656803730648763e-20 ,  \"\u{2028}\",\"\\u0020\"\u{a}\u{a}]\u{9}\u{d},1e-400 \u{9}]],[\"\\\"\\\\\\\"\\\".name\"]]}",
+       "2 {\"\u{1f600}\":{\"\":\"1\u{2028}\u{feff}\"},\"\\\\\":-0,\"0\":[{\"\u{1f600}\":\"\\\"\\\\\"},[]]}\u{9}1 {\"\u{1f600}\":{\"\":\"1\u{2028}\u{feff}\"},\"\\\\\":-0,\"0\":[{\"\u{1f600}\":\"\\\"\\\\\"},[]]}\u{9}0 {\"\u{1f600}\":{\"\":\"1\u{2028}\u{feff}\"},\"\\\\\":-0,\"0\":[{\"\u{1f600}\":\"\\\"\\\\\"},[]],\"a\":[false,[-2.2656803730648763e-20,\"\u{2028}\",\" \"],1e-400]}\u{9}1 {\"\u{1f600}\":{\"\":\"1\u{2028}\u{feff}\"},\"\\\\\":-0,\"0\":[{\"\u{1f600}\":\"\\\"\\\\\"},[]],\"a\":[false,[-2.2656803730648763e-20,\"\u{2028}\",\" \"],1e-400]}\u{9}");
+  Case("{\"doc\":true,\"do\":[[\"[0]\",0.5],[\"\\\"k\\\\u2028\\\".\\\"\\ud83d\\ude00\\\"[x]\",-0.0],[\"\\\"k\\\\u2028\\\".'a.b'\",true],[\"\"],[\"[5][2].\\\"\\\\\\\"\\\"\"]]}",
+       "2 true\u{9}3 true\u{9}2 true\u{9}0 \u{9}1 \u{9}");
+  Case("[\u{a}\u{9}\u{a}-5.20900787190709e",
+       "wrong 4 at 4, 3.1");
+  Case("{\"doc\":\"\\uFFFF\\u001f\\u0000\",\"do\":[[\"\\\"a.b\\\".c.id\\\"\\\\q\\\"\",[]]]}",
+       "3 \"\u{ffff}\\u001f\\u0000\"\u{9}");
+  Case("{\"doc\":null,\"do\":[[\"\\\"\\\\\\\\\\\"[2]\",-0.0],[\"aa\"],[\"0.'\\\"'\",1],[\"\"]]}",
+       "1 null\u{9}1 null\u{9}0 {\"0\":{\"\\\"\":1}}\u{9}0 \u{9}");
+  Case("\u{d} [ {\"\u{e9}\" \u{9}:false },{\"\u{e9}\": \"",
+       "wrong 4 at 27, 1.26");
+  Case("\u{d}0.08478417245829215",
+       "1.2f0.08478417245829215=3fb5b46a5fed4206\u{9}0.08478417245829215\u{9}0.08478417245829215")
+END Cases6;
+
+PROCEDURE Cases7;
+BEGIN
+  Case("{\"doc\":[\u{9} \"\",-0.0,null\u{9}],\"do\":[[\"aa\",true]]}",
+       "2 [\"\",-0.0,null]\u{9}");
+  Case("[ \u{9}\"\\u0062\\\"\\u001F\\u007Aa\u{feff}\u{1f600}1\"\u{9}]\u{d}",
+       "1.1[1.4s\"b\\\"\\u001fza\\ufeff\u{1f600}1\"]\u{9}[\"b\\\"\\u001fza\u{feff}\u{1f600}1\"]\u{9}[\u{1}  \"b\\\"\\u001fza\u{feff}\u{1f600}1\"\u{1}]");
+  Case("{\"doc\":[\u{9}\u{a}{\u{9}\"A\":null,\"k\u{2028}\"\u{d}\u{9}:-1e400,\"\u{e9}\":false\u{a}\u{a}}\u{d}\u{9},[\"\u{feff}\u{2028}\"\u{d},[\"\u{2028}\u{7f}\"\u{d}\u{d}, \u{a}\"\"\u{a}],-5.756558041508821e-128,{\u{a}\"id\"\u{a} :\u{d}\"\\n\\uD83D\\uDE00\"\u{d}}\u{a},\u{9} [\"\",\u{a}\u{a}\"\\\"\u{e9}\"\u{9},\"\u{df}\\u001F\",false,\"\"]\u{d}\u{a}],9007199254740993\u{d}\u{9}],\"do\":[[\"[1].b[5]\",true],[\"ab.A\",false]]}",
+       "2 [{\"A\":null,\"k\u{2028}\":-1e400,\"\u{e9}\":false},[\"\u{feff}\u{2028}\",[\"\u{2028}\u{7f}\",\"\"],-5.756558041508821e-128,{\"id\":\"\\n\u{1f600}\"},[\"\",\"\\\"\u{e9}\",\"\u{df}\\u001f\",false,\"\"]],9007199254740993]\u{9}2 [{\"A\":null,\"k\u{2028}\":-1e400,\"\u{e9}\":false},[\"\u{feff}\u{2028}\",[\"\u{2028}\u{7f}\",\"\"],-5.756558041508821e-128,{\"id\":\"\\n\u{1f600}\"},[\"\",\"\\\"\u{e9}\",\"\u{df}\\u001f\",false,\"\"]],9007199254740993]\u{9}");
+  Case("{\u{a}\u{9}\"id\" \u{d}:\u{9}[\u{d}\"\\\"\\\\ \"\u{9},\u{9}\"\\ta\"],\"b\":{ \u{9}\"\\uD83D\\utruE00\": -2.933471069009317e-272 \u{9},\"aa\"\u{9}:\"\"\u{a}\u{a},\"\\u0061\":true,\u{a}\u{a}\"'\":\"\u{1f600}\u{10ffff}\", \"\\\\\"\u{9}:\"1\\/\"\u{9} }}",
+       "wrong 4 at 46, 2.45");
+  Case("1.7101620275613985e-161\u{d}",
+       "1.1f1.7101620275613985e-161=1e8ec68642970188\u{9}1.7101620275613985e-161\u{9}1.7101620275613985e-161");
+  Case("null\u{9} ",
+       "1.1null\u{9}null\u{9}null");
+  Case("{\"doc\":\" \",\"do\":[[\"..a\"],[\"'b'\",1e-400],[\"[1]\\\"\\\\q\\\"\",-3.456696160999186e-126]]}",
+       "3 \" \"\u{9}2 \" \"\u{9}3 \" \"\u{9}");
+  Case("false ",
+       "1.1false\u{9}false\u{9}false");
+  Case("{\"doc\":{},\"do\":[[\"c\"],[\"[1]\",123456789012345678901234567890]]}",
+       "1 {}\u{9}2 {}\u{9}");
+  Case("{\"doc\":\"\u{2028}\\u000A1\\n1\u{1f600},\u{ffff}\",\"do\":[[\"[5].\\\"a.b\\\"'\"],[\"\",true]]}",
+       "3 \"\u{2028}\\n1\\n1\u{1f600},\u{ffff}\"\u{9}0 true\u{9}");
+  Case("\u{9}0.1\u{a}",
+       "1.2f0.1=3fb999999999999a\u{9}0.1\u{9}0.1");
+  Case("\u{a}\u{d}0e999999999999",
+       "2.2f0e999999999999=0\u{9}0e999999999999\u{9}0e999999999999");
+  Case("[ \u{a}{  \"0\"\u{d} :\"\", \"\\u005B\\u0030]\":\u{d}\u{a}{}\u{9},\"\\u0061.\\u0062\"\u{d}\u{d}:[\u{a}\u{a}[\",\\/\",\"\"\u{a},\"\u{feff},\u{1f600}\u{10ffff}\\u007B /\\uFEFF\",\"\\\\\\n\",\u{a}-2.369088740872613e-182\u{d}\u{9}]\u{d}\u{a},\u{a}\u{d}[ \u{a}]\u{d} ,[\u{d}\"\",1.4243639916252653e-234,-8.111013002517326e-39\u{9}]],\"\"\u{a}:{\u{a}}\u{d},\u{a}\u{9}\"c\"\u{9}\u{d}:[\u{a} \",:]}\u{a},false,[\u{9}[1.6343848957230428e-280\u{a}]\u{a}\u{d}]\u{d}] \u{9}",
+       "wrong 4 at 225, 14.7");
+  Case("{\"doc\":{\u{d}\"\\\"\":{},\"\u{1f600}\"\u{a}:\u{a}\u{9}[{\"aa\"\u{a}:3.3493999143774242e-202\u{9}\u{d},\u{a}\u{d}\"\u{e9}\"\u{a}\u{9}:1.0,\u{d}\"a\":\"\\u0020\"}\u{9}\u{a},12\u{a}],\u{a}\u{9}\"A\":\u{9}1e-2,\u{9}\u{9}\"\u{e9}\":3.607145533696396e-66,\"ab\":\u{9}0.1},\"do\":[[\"[5][0]\",\"x\"],[\"[0].id\"],[\"\\\"\\ud83d\\ude00\\\"\"],[\"A.a\",1]]}",
+       "2 {\"\\\"\":{},\"\u{1f600}\":[{\"aa\":3.3493999143774242e-202,\"\u{e9}\":1.0,\"a\":\" \"},12],\"A\":1e-2,\"\u{e9}\":3.607145533696396e-66,\"ab\":0.1}\u{9}2 {\"\\\"\":{},\"\u{1f600}\":[{\"aa\":3.3493999143774242e-202,\"\u{e9}\":1.0,\"a\":\" \"},12],\"A\":1e-2,\"\u{e9}\":3.607145533696396e-66,\"ab\":0.1}\u{9}0 {\"\\\"\":{},\"A\":1e-2,\"\u{e9}\":3.607145533696396e-66,\"ab\":0.1}\u{9}2 {\"\\\"\":{},\"A\":1e-2,\"\u{e9}\":3.607145533696396e-66,\"ab\":0.1}\u{9}");
+  Case("{\"doc\":4.0250092848020655e-20,\"do\":[[\"A.0\",[]],[\"\",true]]}",
+       "2 4.0250092848020655e-20\u{9}0 true\u{9}");
+  Case("\"\u{7f}\"\u{9}\u{9}",
+       "1.1s\"\\u007f\"\u{9}\"\u{7f}\"\u{9}\"\u{7f}\"");
+  Case("{\"doc\":-5.896437851634659e-210,\"do\":[[\"\"],[\"\",[ \u{a}\"{\u{10ffff}\"]],[\"\\\"\\\\u000a\\\".0[2]\",null],[\"'a'[5].\\\"'\\\"\"],[\"\\\"k\\\\u2028\\\".'c'[2]\"],[\"[3]\",true]]}",
+       "0 \u{9}0 [\"{\u{10ffff}\"]\u{9}2 [\"{\u{10ffff}\"]\u{9}2 [\"{\u{10ffff}\"]\u{9}2 [\"{\u{10ffff}\"]\u{9}1 [\"{\u{10ffff}\"]\u{9}");
+  Case(" {\"a.b\":{\"\u{e9}\":0.1e1,\u{a}\"\\ud83d\\uDE00\":\"\u{a} /*,\"b\":\u{d}\u{9}\"\\u0000\\uFEFF\\/\\u0000\\t\\u00E9\\u0020\\u00E9\"\u{9} },\u{d}\"x y\": 8.309506784565759e-213}",
+       "wrong 4 at 37, 2.17");
+  Case("{\"name\"\u{d} :  true,  \"\\n\":\u{a}\u{a}1.0}",
+       "1.1{name:1.2true,\"\\u000a\":1.20f1.0=3ff0000000000000}\u{9}{\"name\":true,\"\\n\":1.0}\u{9}{\u{1}  \"name\": true,\u{1}  \"\\n\": 1.0\u{1}}");
+  Case("[\u{9}\u{9}1e400,\u{d}{\u{a}\u{d}\u{d}\"n\\u0061me\"\u{a}\u{9}: -1e400\u{9},\"\u{e9}\":\"\",\"'\"\u{d}:\"\\\"1\\udff\\uDFFF\u{2028}\\\"b\\t\u{df}\",\"c\" \u{a}:\u{a}\u{9}\"a\" \u{a}, \u{d}\"a\"  :\"\\t\"\u{a}\u{a}}\u{a},[\" :\",\"\u{10ffff} \\u0009\",1e400]]",
+       "wrong 4 at 59, 3.33");
+  Case("{\"doc\":[{\"\u{1f600}\"\u{9} :-9223372036854775809\u{9} },[\u{a}\u{9}]\u{9},-1,\u{9}\u{d}\"z1,\",\u{a}-9223372036854775809 ],\"do\":[[\"'b'\",\"\u{e9}\"],[\"[5]\"],[\"[2]\",1],[\"[0].b\",\"x\"],[\"\",1E+2],[\"-\",null]]}",
+       "2 [{\"\u{1f600}\":-9223372036854775809},[],-1,\"z1,\",-9223372036854775809]\u{9}1 [{\"\u{1f600}\":-9223372036854775809},[],-1,\"z1,\",-9223372036854775809]\u{9}0 [{\"\u{1f600}\":-9223372036854775809},[],1,\"z1,\",-9223372036854775809]\u{9}0 [{\"\u{1f600}\":-9223372036854775809,\"b\":\"x\"},[],1,\"z1,\",-9223372036854775809]\u{9}0 100.0\u{9}2 100.0\u{9}");
+  Case("n\\u12ull\u{d}",
+       "wrong 4 at 1, 1.2");
+  Case("{\"doc\":\"\",\"do\":[[\"0[0]\",[ \u{d}\u{a}[\u{a}\u{9}1\u{9},\u{9}\u{d}\"\u{20ac}b\",\u{9}\u{d}\"\"\u{d} ],{},true,-9223372036854775809 ,\u{9}[\"\\u0000\u{20ac}\\/\",\u{a}\"\",\u{d}\"\u{2028}\"\u{a}]\u{d}\u{9}]],[\"c.\\\"\\ud83d\\ude00\\\"'\"],[\"[3]\",-0.0],[\"'ab'.name\",[\u{d}-0\u{a},{\u{a}\"\\\"\"\u{a}\u{d}:\",\\u0000\",\"aa\" :true\u{a}}  ]],[\"[5][3]\",1.1737652268432568e-275]]}",
+       "2 \"\"\u{9}3 \"\"\u{9}2 \"\"\u{9}2 \"\"\u{9}2 \"\"\u{9}");
+  Case("{ \u{d}\"a\\u0062:{\u{a} \"\\\"\"\u{9}:null\u{a} ,\"i+d\":null,\"aa\":\"{ \u{7f}\"\u{d}} }\u{d}",
+       "wrong 4 at 13, 1.14");
+  Case("\u{d}\u{9}[\"\"\u{9}\\udc00\u{a}]",
+       "wrong 4 at 6, 1.7");
+  Case("\"\\u0009\\",
+       "wrong 4 at 0, 1.1");
+  Case("-1.4301362816325726e-99",
+       "1.1f-1.4301362816325726e-99=ab690647ca92af8a\u{9}-1.4301362816325726e-99\u{9}-1.4301362816325726e-99");
+  Case("{\u{9}\u{d} \"x y\":-2.19647555703297e-88}",
+       "1.1{\"x y\":1.5f-2.19647555703297e-88=adbbf6e12b74369d}\u{9}{\"x y\":-2.19647555703297e-88}\u{9}{\u{1}  \"x y\": -2.19647555703297e-88\u{1}}");
+  Case("[ \u{a}true\u{a},\"\\t\\\\\",\u{d}\u{d}\"\"]",
+       "1.1[2.1true,3.2s\"\\u0009\\\\\",3.11s\"\"]\u{9}[true,\"\\t\\\\\",\"\"]\u{9}[\u{1}  true,\u{1}  \"\\t\\\\\",\u{1}  \"\"\u{1}]");
+  Case("{\"doc\":{ \u{d}\"b\"\u{a} :\u{9}[],\"a\":true\u{9}},\"do\":[[\"\\\"a.b\\\".\\\"'\\\"\",{}],[\"\\\"\\\\\\\"\\\"[2][2]\",{\"a.\\u0062\":\u{9}false\u{9}\u{d},\"\\u000A\"\u{d}:-6.976612019769402e-285\u{d} ,\"nam\\u0065\":{\"k\u{2028}\":\"\\u00DF\u{df}\u{e9}\",\u{a}\"\"\u{d}\u{a}:\"\u{ffff}\\\\,\\u2028\u{2028}\u{feff}\\u002c\\u0031\",\u{9}\"\\\"\":\"zb\"}}],[\"c[1].''\",5e-324],[\"\\\"\\\\u000a\\\"\",[\u{d}\"b\" ]]]}",
+       "0 {\"b\":[],\"a\":true,\"a.b\":{\"'\":{}}}\u{9}1 {\"b\":[],\"a\":true,\"a.b\":{\"'\":{}}}\u{9}1 {\"b\":[],\"a\":true,\"a.b\":{\"'\":{}}}\u{9}0 {\"b\":[],\"a\":true,\"a.b\":{\"'\":{}},\"\\n\":[\"b\"]}\u{9}");
+  Case("\u{d} [3.748250049897418e-119,\u{a}\"a\u{7f}\u{2028}\"]",
+       "1.3[1.4f3.748250049897418e-119=27583281f6a95fc0,2.1s\"a\\u007f\\u2028\"]\u{9}[3.748250049897418e-119,\"a\u{7f}\u{2028}\"]\u{9}[\u{1}  3.748250049897418e-119,\u{1}  \"a\u{7f}\u{2028}\"\u{1}]");
+  Case("\u{d}\u{d}-\\u000a\\u000A",
+       "wrong 4 at 3, 1.4");
+  Case("{\"doc\":[],\"do\":[[\"[0]\",{\u{d}\"\\u0061a\"\u{9}:{},\"\\u000A\":1\u{d},\"\\u0063\":\u{a}\"\u{e9}\\u20AC\"}]]}",
+       "0 [{\"aa\":{},\"\\n\":1,\"c\":\"\u{e9}\u{20ac}\"}]\u{9}");
+  Case("{\"doc\":[\u{a} \u{a}[\u{d}true,null,false],{\u{d}\u{9}\"A\"\u{9}\u{a}:[0.0]\u{9} },[\u{a}]],\"do\":[[\"[5].c\",\"\u{2028}\\u0009\\ta\u{df}\u{20ac}\\u001f\\n\"],[\"[0].\\\"[0]\\\"\",1e300],[\"'k\\u2028'\",0.5],[\"ab[0]\",[]],[\"\",1.7976931348623157e308],[\"\\\"k\\\\u2028\\\"\",[\u{a}1.7976931348623159e308\u{9}\u{9}, {\u{d}\"-\":\u{a} 5e-324}, \u{a}true]]]}",
+       "1 [[true,null,false],{\"A\":[0.0]},[]]\u{9}2 [[true,null,false],{\"A\":[0.0]},[]]\u{9}2 [[true,null,false],{\"A\":[0.0]},[]]\u{9}2 [[true,null,false],{\"A\":[0.0]},[]]\u{9}0 1.7976931348623157e308\u{9}2 1.7976931348623157e308\u{9}");
+  Case("7.159346747731149e-163",
+       "1.1f7.159346747731149e-163=1e449d2b47d61355\u{9}7.159346747731149e-163\u{9}7.159346747731149e-163");
+  Case("\u{a}-4.019042949762476e}243",
+       "wrong 4 at 20, 2.20");
+  Case("\u{a}\u{9}\"\\na\"\u{d} ",
+       "2.2s\"\\u000aa\"\u{9}\"\\na\"\u{9}\"\\na\"");
+  Case("\u{a}true\u{9}\u{9}",
+       "2.1true\u{9}true\u{9}true");
+  Case("\u{d}fal\\e ",
+       "wrong 4 at 4, 1.5");
+  Case(" [[\"\\/\u{2028}\"],1.1798694579710815e-19,[{\u{9} \"aa\":\u{9}\" \"\u{d}\u{9},\"\\\"\": [\u{9}\"\" ,null,\"\u{ffff}\"],\"0\":\u{d}[\"\u{feff}\u{20ac}\\u000a\"\u{9}\u{d},\"1\\/\u{7f}\u{10ffff}:\\u0009\\n\\uFFFF\"]\u{a}\u{a}},\u{9}true,\u{a} \"\u{1f600}\"\u{d} ,\"\\u0000\",\u{d}\u{d}0]]",
+       "1.2[1.3[1.4s\"/\\u2028\"],1.11f1.1798694579710815e-19=3c01696bb8a1665d,1.34[1.35{aa:1.38s\" \",\"\\\"\":1.50[1.58s\"\",1.62null,1.67s\"\u{ffff}\"],0:1.72[1.78s\"\\ufeff\u{20ac}\\u000a\",1.91s\"1/\\u007f\u{10ffff}:\\u0009\\u000a\u{ffff}\"]},3.4true,4.2s\"\u{1f600}\",4.8s\"\\u0000\",4.19i0=0=0]]\u{9}[[\"/\u{2028}\"],1.1798694579710815e-19,[{\"aa\":\" \",\"\\\"\":[\"\",null,\"\u{ffff}\"],\"0\":[\"\u{feff}\u{20ac}\\n\",\"1/\u{7f}\u{10ffff}:\\t\\n\u{ffff}\"]},true,\"\u{1f600}\",\"\\u0000\",0]]\u{9}[\u{1}  [\u{1}    \"/\u{2028}\"\u{1}  ],\u{1}  1.1798694579710815e-19,\u{1}  [\u{1}    {\u{1}      \"aa\": \" \",\u{1}      \"\\\"\": [\u{1}        \"\",\u{1}        null,\u{1}        \"\u{ffff}\"\u{1}      ],\u{1}      \"0\": [\u{1}        \"\u{feff}\u{20ac}\\n\",\u{1}        \"1/\u{7f}\u{10ffff}:\\t\\n\u{ffff}\"\u{1}      ]\u{1}    },\u{1}    true,\u{1}    \"\u{1f600}\",\u{1}    \"\\u0000\",\u{1}    0\u{1}  ]\u{1}]");
+  Case("{\"doc\":[\u{d}\u{d}{\u{9}\"k\u{2028}\":\":\u{feff}\\t\\n\\u007a\u{ffff}\\u001f\\\\\" ,\u{a} \"\\\"\":\u{d} {},\"\\n\" \u{9}:\u{d}\"\u{20ac}z\"}],\"do\":[[\"'-'.'\\ud83d\\ude00'\",[[  \"\\u0009\u{2028}\\t\"]]],[\"\\\"\\\\\\\"\\\"[0]\",[\u{a}{\"\":\u{a}\"\u{df}\\t\u{e9}\"\u{9}},1.7976931348623157e308\u{a} ,1e-400\u{9}]],[\"[3].\\\"\\\"\",1e300]]}",
+       "2 [{\"k\u{2028}\":\":\u{feff}\\t\\nz\u{ffff}\\u001f\\\\\",\"\\\"\":{},\"\\n\":\"\u{20ac}z\"}]\u{9}2 [{\"k\u{2028}\":\":\u{feff}\\t\\nz\u{ffff}\\u001f\\\\\",\"\\\"\":{},\"\\n\":\"\u{20ac}z\"}]\u{9}1 [{\"k\u{2028}\":\":\u{feff}\\t\\nz\u{ffff}\\u001f\\\\\",\"\\\"\":{},\"\\n\":\"\u{20ac}z\"}]\u{9}");
+  Case("{\"doc\":-9223372036854775809,\"do\":[[\"c[0].c\\\"\\\\q\\\"\",\"x\"],[\"\\\"\\\"\"],[\"\\\"k\\\\u2028\\\".\\\"\\\\\\\"\\\".c[\",1e300],[\"\\\"\\\"[5].'[0]'\",null]]}",
+       "3 -9223372036854775809\u{9}2 -9223372036854775809\u{9}3 -9223372036854775809\u{9}2 -9223372036854775809\u{9}");
+  Case("1e40\u{a}",
+       "1.1f1e40=483d6329f1c35ca5\u{9}1e40\u{9}1e40");
+  Case("\u{9}[ 1.1954929557691446e-236\u{d},\"\\u001f\\\\\\/\" ]",
+       "1.2[1.4f1.1954929557691446e-236=ef3763a490d16db,1.29s\"\\u001f\\\\/\"]\u{9}[1.1954929557691446e-236,\"\\u001f\\\\/\"]\u{9}[\u{1}  1.1954929557691446e-236,\u{1}  \"\\u001f\\\\/\"\u{1}]");
+  Case("{\"doc\":\"\u{20ac}\\u007f\",\"do\":[[\"[5]\",[\u{a}\u{d}\u{d}\u{d}[\u{9}4.9602759710212246e-18,\",\\u0031\\u007b\u{10ffff}\\u0009\\u0000\u{2028}\\u000A\",\"\u{1f600}\\u001F\u{e9}\",\"\\\\,\\u001f\",\"\\t\u{7f}b\"],{\u{d}\"b\":2.1283720533426717e-56,\u{a}\"\\u0061\":\"\\/z\",\"\u{1f600}\":\"\", \"0\"\u{d}:\u{a} 1e-2 ,\u{a}\"\\\\\" :true}\u{d},1.083951869230887e-162  ,\u{9}\u{a}1e-2\u{d},\u{9}\u{9}{\u{d}\u{d}}]],[\"-.'c'\"]]}",
+       "2 \"\u{20ac}\u{7f}\"\u{9}2 \"\u{20ac}\u{7f}\"\u{9}");
+  Case("\"\\u0062\u{df}\\n\u{2028}a\u{feff}\\u003A\u{feff}\"",
+       "1.1s\"b\u{df}\\u000a\\u2028a\\ufeff:\\ufeff\"\u{9}\"b\u{df}\\n\u{2028}a\u{feff}:\u{feff}\"\u{9}\"b\u{df}\\n\u{2028}a\u{feff}:\u{feff}\"");
+  Case("\u{d}{\u{d}\"\\ud83d\\ude00\":\"\\u0000\",\u{a}\u{9}\"a.b\":{\u{9} \"\\\"\":-9223372036854775809 \u{9},\"\u{1f600}\":\"\\t\"\u{9} }\u{d}} ",
+       "1.2{\"\u{1f600}\":1.4s\"\\u0000\",\"a.b\":2.2{\"\\\"\":2.11i-9223372036854775809!=c3e0000000000000,\"\u{1f600}\":2.39s\"\\u0009\"}}\u{9}{\"\u{1f600}\":\"\\u0000\",\"a.b\":{\"\\\"\":-9223372036854775809,\"\u{1f600}\":\"\\t\"}}\u{9}{\u{1}  \"\u{1f600}\": \"\\u0000\",\u{1}  \"a.b\": {\u{1}    \"\\\"\": -9223372036854775809,\u{1}    \"\u{1f600}\": \"\\t\"\u{1}  }\u{1}}");
+  Case("false\u{d}",
+       "1.1false\u{9}false\u{9}false");
+  Case("\u{9}\u{9}\"\\t\"",
+       "1.3s\"\\u0009\"\u{9}\"\\t\"\u{9}\"\\t\"");
+  Case("\u{9}\u{9}\"\\n\"",
+       "1.3s\"\\u000a\"\u{9}\"\\n\"\u{9}\"\\n\"")
+END Cases7;
+
+PROCEDURE Cases8;
+BEGIN
+  Case("\"\\u001F\"",
+       "1.1s\"\\u001f\"\u{9}\"\\u001f\"\u{9}\"\\u001f\"");
+  Case("[\u{9} ]\u{d}",
+       "1.1[]\u{9}[]\u{9}[]");
+  Case("\u{a}\u{d}1.524080895719391e-301",
+       "2.2f1.524080895719391e-301=17a21099a1d1042\u{9}1.524080895719391e-301\u{9}1.524080895719391e-301");
+  Case("\u{9} \"/\u{1f600}\u{ffff}\\\\:\\DBFF\\udfff\\\\\\/\"",
+       "wrong 4 at 15, 1.11");
+  Case("[\u{d} 1,-2.240021233889509e-194,\u{d}\"\\ud83d\\ude00\\u000a \",\u{9}\u{d}-9223372036854775808,\u{a}\"z/\" ]",
+       "1.1[1.4i1=1=3ff0000000000000,1.6f-2.240021233889509e-194=97ba29c169875dd2,1.31s\"\u{1f600}\\u000a \",1.55i-9223372036854775808=-9223372036854775808=c3e0000000000000,2.1s\"z/\"]\u{9}[1,-2.240021233889509e-194,\"\u{1f600}\\n \",-9223372036854775808,\"z/\"]\u{9}[\u{1}  1,\u{1}  -2.240021233889509e-194,\u{1}  \"\u{1f600}\\n \",\u{1}  -9223372036854775808,\u{1}  \"z/\"\u{1}]");
+  Case("\u{9}[\u{9}\u{9}]",
+       "1.2[]\u{9}[]\u{9}[]");
+  Case("{\"\u{e9}\"\u{9}:\\  \"b\u{e9},\\u0000\\u007a\\uDBFF\\uDFFF1,\",\"-\" \u{a}:\u{a}\u{d}{\u{9}},\u{d}\u{9}\"A\":\u{d}9223372036854775807}",
+       "wrong 4 at 7, 1.7");
+  Case(" \"\\u0null020{\\/\"\u{a}\u{a}",
+       "wrong 4 at 5, 1.6");
+  Case("true\u{9}\u{d}",
+       "1.1true\u{9}true\u{9}true");
+  Case("Infinity\\u001Fz\"\\udc00\u{9}\u{9}",
+       "wrong 4 at 0, 1.1");
+  Case("{\u{a}\u{d}\"[0\\u005D\":\"\\u007A\u{2028}\"\u{d}\u{a},\"a\": \"\\u000a\u{20ac}\"\u{9} ,\"\\0061a\"\u{d}:\"a\u{10ffff}\u{feff}:\"}",
+       "wrong 4 at 49, 3.21");
+  Case("\u{a}[false \u{9},",
+       "wrong 4 at 1, 2.1");
+  Case("{\"doc\":\"a\",\"do\":[[\"\\\"k\\\\u2028\\\"\",{\"\\u0030\" \u{d}:12,\"\"\u{d}\u{d}:{\u{d}}\u{a}\u{d}}],[\"\\\"[0]\\\".A\",-0.0],[\"\",{\"a\\u002eb\":\u{9}{}\u{d},\"-\"\u{a}:\u{d}1E+2,\"b\" \u{9}:100000000000000000000\u{a}\u{a}}]]}",
+       "2 \"a\"\u{9}2 \"a\"\u{9}0 {\"a.b\":{},\"-\":1E+2,\"b\":100000000000000000000}\u{9}");
+  Case("\"\\nz\\u0020\" \u{d}",
+       "1.1s\"\\u000az \"\u{9}\"\\nz \"\u{9}\"\\nz \"");
+  Case("{\"doc\":8.53579188230714e-232,\"do\":[[\"\\\"\\\\u000a\\\"\"]]}",
+       "2 8.53579188230714e-232\u{9}");
+  Case("[\u{d}[]\u{d},\u{a}\u{a}\"\u{10ffff}\\\\1{  \u{2028},\"\u{9},\u{9}\u{a}-0,\u{d}{\"x\\u0020y\"\u{9}\u{a}:\"\u{feff}\",\"'\":-2.5907814766603627e-186\u{a},\"\u{1f600}\"\u{a}: null}\u{9},{\u{d}\"\\u0062\":\"b\\uD83D\\ude00\\u0031\" }\u{d}]  ",
+       "1.1[1.3[],3.1s\"\u{10ffff}\\\\1{  \\u2028,\",4.1i-0=0=8000000000000000,4.5{\"x y\":4.6s\"\\ufeff\",\"'\":5.6f-2.5907814766603627e-186=99668b9fd47ef69a,\"\u{1f600}\":6.2null},7.10{b:7.12s\"b\u{1f600}1\"}]\u{9}[[],\"\u{10ffff}\\\\1{  \u{2028},\",-0,{\"x y\":\"\u{feff}\",\"'\":-2.5907814766603627e-186,\"\u{1f600}\":null},{\"b\":\"b\u{1f600}1\"}]\u{9}[\u{1}  [],\u{1}  \"\u{10ffff}\\\\1{  \u{2028},\",\u{1}  -0,\u{1}  {\u{1}    \"x y\": \"\u{feff}\",\u{1}    \"'\": -2.5907814766603627e-186,\u{1}    \"\u{1f600}\": null\u{1}  },\u{1}  {\u{1}    \"b\": \"b\u{1f600}1\"\u{1}  }\u{1}]");
+  Case("\u{9}\u{9}false",
+       "1.3false\u{9}false\u{9}false");
+  Case("[-3.586776213592077e-58]",
+       "1.1[1.2f-3.586776213592077e-58=b40202fb52345b87]\u{9}[-3.586776213592077e-58]\u{9}[\u{1}  -3.586776213592077e-58\u{1}]");
+  Case("\"\\u20AC:\u{2028}zb\\n:,\"",
+       "1.1s\"\u{20ac}:\\u2028zb\\u000a:,\"\u{9}\"\u{20ac}:\u{2028}zb\\n:,\"\u{9}\"\u{20ac}:\u{2028}zb\\n:,\"");
+  Case("\u{9}[\u{9} ]\u{9}",
+       "1.2[]\u{9}[]\u{9}[]");
+  Case("\"z\\t1\"",
+       "1.1s\"z\\u00091\"\u{9}\"z\\t1\"\u{9}\"z\\t1\"");
+  Case(" \u{9}[ \u{9}1\u{d},[\u{9}\",\u{2028}\",\u{a}\"\u{7f}\"\u{9}]\u{a},\u{9}\u{a}\"\",-6.726905214018279e-241,{}] \u{9}",
+       "1.3[1.6i1=1=3ff0000000000000,1.9[1.11s\",\\u2028\",2.1s\"\\u007f\"],4.1s\"\",4.4f-6.726905214018279e-241=8e11f1298fa52edf,4.28{}]\u{9}[1,[\",\u{2028}\",\"\u{7f}\"],\"\",-6.726905214018279e-241,{}]\u{9}[\u{1}  1,\u{1}  [\u{1}    \",\u{2028}\",\u{1}    \"\u{7f}\"\u{1}  ],\u{1}  \"\",\u{1}  -6.726905214018279e-241,\u{1}  {}\u{1}]");
+  Case("-9223372036854775808",
+       "1.1i-9223372036854775808=-9223372036854775808=c3e0000000000000\u{9}-9223372036854775808\u{9}-9223372036854775808");
+  Case("{\"doc\":{\"\\n\"\u{9}:[{\"a\\u0061\"\u{a}:\"\\u0000\u{df}\\\"\"} ,{\u{9}\u{a}\"\\u0027\":2.2719507168046443e-244}\u{a},false,true,  [\"\", \"\"]\u{a}\u{9}]},\"do\":[[\"\"],[\"[2]\",1],[\"c\",0.5],[\"\\\"\"],[\"\",null],[\"'a.b'[5].\\\"a.b\\\"\",null]]}",
+       "0 \u{9}1 \u{9}0 {\"c\":0.5}\u{9}3 {\"c\":0.5}\u{9}0 null\u{9}1 null\u{9}");
+  Case("\"\\u00e9\"\u{a}\u{a}",
+       "1.1s\"\u{e9}\"\u{9}\"\u{e9}\"\u{9}\"\u{e9}\"");
+  Case("\u{d}\u{d}{ }",
+       "1.3{}\u{9}{}\u{9}{}");
+  Case("{\"doc\":null,\"do\":[[\"[0]\",\"x\"]]}",
+       "0 [\"x\"]\u{9}");
+  Case("{\u{d}\"a.b\"\u{d}\u{9}:[],\u{a}\u{9}\"x y\":\"\",\"aa\"\u{9}:\"1\\u0000\u{df}\",\"a\"\u{a}\u{a}:0.0,\"\\u0063\" : {\"\u{1f600}\"\u{9}\u{a}:\u{d}\"\\\"\\u000a1\u{7f}\\u007b\u{2028}\u{df}\\u007a\",\"k\\u2028\"\u{d}:\u{9}\u{d}\"\u{1f600}\\u0009{z",
+       "wrong 4 at 117, 5.43");
+  Case("\u{d}{\u{9}\u{d}\"\\u0069d\":\"\\uFEFF\\u0000\u{e9} \u{2028}\\u001F\u{ffff}\\u0000\",\u{9}\"x y\":9223372036854775807,\"\u{e9}\":2.1254311255189742e-190}",
+       "1.2{id:1.5s\"\\ufeff\\u0000\u{e9} \\u2028\\u001f\u{ffff}\\u0000\",\"x y\":1.47i9223372036854775807=9223372036854775807=43e0000000000000,\"\u{e9}\":1.73f2.1254311255189742e-190=188e4db8fec774f9}\u{9}{\"id\":\"\u{feff}\\u0000\u{e9} \u{2028}\\u001f\u{ffff}\\u0000\",\"x y\":9223372036854775807,\"\u{e9}\":2.1254311255189742e-190}\u{9}{\u{1}  \"id\": \"\u{feff}\\u0000\u{e9} \u{2028}\\u001f\u{ffff}\\u0000\",\u{1}  \"x y\": 9223372036854775807,\u{1}  \"\u{e9}\": 2.1254311255189742e-190\u{1}}");
+  Case("[\u{a}\"\" ,{\u{9}\"\\u000a\"1[\u{9}\"\\u001f\u{feff}\"\u{a}] \u{9},\"\\\\\":\u{9}\u{9}5.04338002147244e-269}]\u{a}",
+       "wrong 4 at 16, 2.15");
+  Case("\u{9} \"\\\\\\u0061\"",
+       "1.3s\"\\\\a\"\u{9}\"\\\\a\"\u{9}\"\\\\a\"");
+  Case("\"\\u007F1\u{7f}\" ",
+       "1.1s\"\\u007f1\\u007f\"\u{9}\"\u{7f}1\u{7f}\"\u{9}\"\u{7f}1\u{7f}\"");
+  Case("{\u{d}\u{d}\"a\\u0061\"\"\u{2028}\u{1f600}\" ,\"id\"\u{a}\u{a}:\u{a}\u{d}\"\\\"\u{1f600}:\\u0020aa\\u0000\u{feff}\"}",
+       "wrong 4 at 12, 1.13");
+  Case("{\"doc\":null,\"do\":[[\"\\\"[0]\\\"[2]\",true],[\"[0].aa\"],[\"'\\\\'.\\\"[0]\\\"\",true],[\"\",1],[\"\",{\"x\\u0020y\":\u{d}\u{d}null\u{d}}]]}",
+       "1 null\u{9}1 null\u{9}0 {\"\\\\\":{\"[0]\":true}}\u{9}0 1\u{9}0 {\"x y\":null}\u{9}");
+  Case(" \u{9}[\u{9}\u{a}\"\u{ffff}\\\"\\u020,\u{ffff}\\\"\\u000a\\u2028\",\"\",\u{a} \"\\\\1 b\\\\\u{2028}/\\u001F\"\u{a}\u{9}]",
+       "wrong 4 at 16, 2.10");
+  Case(" \u{9}{\u{d}\u{d}\"ab\"\u{d}\u{9}:{ \"a\"\u{9} :\u{d} \"\\u007f,\"},\"b\" :-9223372036854775808\u{d}}",
+       "1.3{ab:1.6{a:1.15s\"\\u007f,\"},b:1.34i-9223372036854775808=-9223372036854775808=c3e0000000000000}\u{9}{\"ab\":{\"a\":\"\u{7f},\"},\"b\":-9223372036854775808}\u{9}{\u{1}  \"ab\": {\u{1}    \"a\": \"\u{7f},\"\u{1}  },\u{1}  \"b\": -9223372036854775808\u{1}}");
+  Case("[ \u{d}\u{a} \"\\u0009\u{ffff}\",\u{d}\u{d}true,\u{a}\u{d}true\u{a}]\u{d}",
+       "1.1[2.2s\"\\u0009\u{ffff}\",2.14true,3.2true]\u{9}[\"\\t\u{ffff}\",true,true]\u{9}[\u{1}  \"\\t\u{ffff}\",\u{1}  true,\u{1}  true\u{1}]");
+  Case("nu\\ll\u{d}\u{a}",
+       "wrong 4 at 2, 1.3");
+  Case("{\"doc\":[\u{9}true],\"do\":[[\"c.ab\",{  \"x y\":\u{d}[\"\\u000A\u{df}\",\u{a}-1.9582715950555794e-86\u{d} ,\"\",  \"\",\u{a}\u{9}\"\"]\u{a}}],[\"\",null]]}",
+       "2 [true]\u{9}0 null\u{9}");
+  Case("\u{a}\u{a}{\u{9}\u{9}\"c\":\u{9}\"\\u0000\\uffff\u{1f600}\" \u{d},\"\\n\" :\"1\"\u{a}\u{9},\u{d}\"aa\":\"1\",\"a\":1.9040343246224093e-201,\"\":1}",
+       "3.1{c:3.4s\"\\u0000\u{ffff}\u{1f600}\",\"\\u000a\":3.27s1,aa:4.4s1,a:4.13f1.9040343246224093e-201=1642a7c0b065d060,\"\":4.41i1=1=3ff0000000000000}\u{9}{\"c\":\"\\u0000\u{ffff}\u{1f600}\",\"\\n\":\"1\",\"aa\":\"1\",\"a\":1.9040343246224093e-201,\"\":1}\u{9}{\u{1}  \"c\": \"\\u0000\u{ffff}\u{1f600}\",\u{1}  \"\\n\": \"1\",\u{1}  \"aa\": \"1\",\u{1}  \"a\": 1.9040343246224093e-201,\u{1}  \"\": 1\u{1}}");
+  Case("{\"doc\":\"\\/z\\u0020\u{e9}\\/,\u{df}\\u0009\",\"do\":[[\"id.'b'[0]\",{\u{a}\u{d}\"A\" \u{a}:{ \u{a}\"a\\u0061\"\u{d}\u{d}: \u{d}\":\u{feff}{z\\u001fz\u{2028}\u{1f600}\"},\"a\":\u{d}{\u{a} }}],[\"\\\"\\u00e9\\\".name\"],[\"\\\"\\\\\\\\\\\"\"]]}",
+       "2 \"/z \u{e9}/,\u{df}\\t\"\u{9}2 \"/z \u{e9}/,\u{df}\\t\"\u{9}2 \"/z \u{e9}/,\u{df}\\t\"\u{9}");
+  Case("\u{d}-e400 \u{d}",
+       "wrong 4 at 2, 1.3");
+  Case("{\"doc\":false,\"do\":[[\"\\\"'\\\".'0'\",null],[\"\\\"x y\\\".ab\"],[\"'[0]'\",true],[\"[0][0]\",0.5]]}",
+       "2 false\u{9}2 false\u{9}2 false\u{9}2 false\u{9}");
+  Case("\"z\\u001f\"",
+       "1.1s\"z\\u001f\"\u{9}\"z\\u001f\"\u{9}\"z\\u001f\"");
+  Case("{\"doc\":true,\"do\":[[\"'id'.ab.\\\"[0]\\\"\"]]}",
+       "2 true\u{9}");
+  Case("{\"doc\":false,\"do\":[[\"[2][2]\"],[\"name.'[0]'\",true],[\"'name'[1]\",true],[\"\"],[\"\\\"\\ud83d\\ude00\\\".ab.\\\"\\\\\\\"\\\"\",\":\u{7f}{\"],[\"\",[]]]}",
+       "2 false\u{9}2 false\u{9}2 false\u{9}0 \u{9}0 {\"\u{1f600}\":{\"ab\":{\"\\\"\":\":\u{7f}{\"}}}\u{9}0 []\u{9}");
+  Case("{\"doc\":\"z\",\"do\":[[\"[5].\\\"[0]\\\"\"],[\"\",1e300],[\"'\\\"'\",{\u{a}\u{9}\"c\"\u{d}\u{d}:true \u{d}, \"a\":\u{9}\u{a}1e400,\"\":9007199254740993,\u{9}\"x\\u0020y\":[\u{9}\"\u{2028}a\"\u{d}\u{a}] ,\u{a}\"\u{1f600}\":\u{a}\u{a}{\u{9}}}],[\"[2]\",[ \u{a}]]]}",
+       "2 \"z\"\u{9}0 1e300\u{9}2 1e300\u{9}2 1e300\u{9}");
+  Case("{\"\\u0061\":[],\"aa\":5e-324}",
+       "1.1{a:1.2[],aa:1.14f5e-324=1}\u{9}{\"a\":[],\"aa\":5e-324}\u{9}{\u{1}  \"a\": [],\u{1}  \"aa\": 5e-324\u{1}}");
+  Case("true\u{d} ",
+       "1.1true\u{9}true\u{9}true");
+  Case("\u{a}\"a\\u001f\"",
+       "2.1s\"a\\u001f\"\u{9}\"a\\u001f\"\u{9}\"a\\u001f\"")
+END Cases8;
+
+PROCEDURE Cases9;
+BEGIN
+  Case("\u{9}\u{9}trueNaN\u{d}NaN",
+       "wrong 4 at 6, 1.7");
+  Case("{  \u{d}\"\\n\"\u{9}\u{9}:\u{a}\u{d}{\u{9}\u{d}\"aa\":tru1.0,\u{9}\u{9}\"\\ud83d\\ude00\":\"\\u00df\u{1f600}\\uD83D\\uDE00\\\"\\u000a\u{20ac} 1\"\u{d},\"\\u0062\":\u{a}1.2565124836773074e-209} \u{9},\"\\\\\"\u{9}:[\u{d}\"\u{ffff}\\u001F\",\"\\u0009\\u001F\\u0000\"]}",
+       "wrong 4 at 24, 2.13");
+  Case("{\u{9}\u{a}} ",
+       "1.1{}\u{9}{}\u{9}{}");
+  Case("nan}\u{a}",
+       "wrong 4 at 1, 1.2");
+  Case("\u{a}24703282292062327e-324",
+       "2.1f24703282292062327e-324=11c37937e08000\u{9}24703282292062327e-324\u{9}24703282292062327e-324");
+  Case("\"\u{7f}\\u006111z\u{20ac}\\\\\u{ffff}\"",
+       "1.1s\"\\u007fa11z\u{20ac}\\\\\u{ffff}\"\u{9}\"\u{7f}a11z\u{20ac}\\\\\u{ffff}\"\u{9}\"\u{7f}a11z\u{20ac}\\\\\u{ffff}\"");
+  Case(" { \"k\u{2028}\"\u{a}\u{a}:\u{d}\"\"\u{a}\u{d},\"[0\\u005D\"\u{a}:\"\u{20ac}\\u0062/\" \u{d},\"A\":\u{d}null}",
+       "1.2{\"k\\u2028\":1.4s\"\",\"[0]\":4.3s\"\u{20ac}b/\",A:5.15null}\u{9}{\"k\u{2028}\":\"\",\"[0]\":\"\u{20ac}b/\",\"A\":null}\u{9}{\u{1}  \"k\u{2028}\": \"\",\u{1}  \"[0]\": \"\u{20ac}b/\",\u{1}  \"A\": null\u{1}}");
+  Case(" [\u{9}\u{d}8.65923",
+       "wrong 4 at 1, 1.2");
+  Case("[0e999999999999,\"\" ,\u{9}\u{9}[\u{d}\u{a}]]",
+       "1.1[1.2f0e999999999999=0,1.17s\"\",1.23[]]\u{9}[0e999999999999,\"\",[]]\u{9}[\u{1}  0e999999999999,\u{1}  \"\",\u{1}  []\u{1}]");
+  Case("{\"doc\":3.503658126388806e-221,\"do\":[[\"\\\"x y\\\".\\\"k\\\\u2028\\\"[2]\",1e300]]}",
+       "2 3.503658126388806e-221\u{9}");
+  Case("{\u{a}[\u{9}}",
+       "wrong 4 at 2, 2.1");
+  Case("{\u{a}\"a.\\u0062\"\u{9}:0.0}\u{9}\u{a}",
+       "1.1{\"a.b\":2.1f0.0=0}\u{9}{\"a.b\":0.0}\u{9}{\u{1}  \"a.b\": 0.0\u{1}}");
+  Case("{\"doc\":\"a,\",\"do\":[[\"\\\"x y\\\"\",-5.564369478549303e-97],[\"[5][0]\",-0.0]]}",
+       "2 \"a,\"\u{9}2 \"a,\"\u{9}");
+  Case("{\"doc\":0.1e1,\"do\":[[\"id.\\\"\\ud83d\\ude00\\\".\\\"\\u00e9\\\"\",null],[\"[5][0].\\\"\\ud83d\\ude00\\\"\",9007199254740993],[\"[0]\",\"\u{1f600}\"]]}",
+       "2 0.1e1\u{9}2 0.1e1\u{9}2 0.1e1\u{9}");
+  Case("[-1.3831074153782247e-234]",
+       "1.1[1.2f-1.3831074153782247e-234=8f61973686a7a68a]\u{9}[-1.3831074153782247e-234]\u{9}[\u{1}  -1.3831074153782247e-234\u{1}]");
+  Case("\u{d}{\"name\"\u{a}:{  \u{a}\u{d}\"\\u006Eame\":\u{d}{\"\u{e9}\":\u{9}{\"\\u0061\":\u{d}-1.3545309203170645e-240\u{a}\u{d},\u{a}\u{9}\"x y\":\"\u{1f600}\u{20ac}\",\u{a}\u{d}\"A\"\u{9}: \":\"}}},\u{d}\u{9}\"[0]\":7.520513032196127e-60}\u{a}",
+       "1.2{name:1.3{name:3.2{\"\u{e9}\":3.16{a:3.22f-1.3545309203170645e-240=8e221066766320b4,\"x y\":5.2s\"\u{1f600}\u{20ac}\",A:6.2s\":\"}}},\"[0]\":6.17f7.520513032196127e-60=33a82b84ec83e6a1}\u{9}{\"name\":{\"name\":{\"\u{e9}\":{\"a\":-1.3545309203170645e-240,\"x y\":\"\u{1f600}\u{20ac}\",\"A\":\":\"}}},\"[0]\":7.520513032196127e-60}\u{9}{\u{1}  \"name\": {\u{1}    \"name\": {\u{1}      \"\u{e9}\": {\u{1}        \"a\": -1.3545309203170645e-240,\u{1}        \"x y\": \"\u{1f600}\u{20ac}\",\u{1}        \"A\": \":\"\u{1}      }\u{1}    }\u{1}  },\u{1}  \"[0]\": 7.520513032196127e-60\u{1}}");
+  Case("\u{9}[{\"\\u002D\"':\u{9}-3.629297905930118",
+       "wrong 4 at 11, 1.12");
+  Case("\\x\u{a}\u{d}\"\"",
+       "wrong 4 at 0, 1.1");
+  Case(" 8.944584194837463e-173\u{a}",
+       "1.2f8.944584194837463e-173=1c361f67b1bc87ee\u{9}8.944584194837463e-173\u{9}8.944584194837463e-173");
+  Case("\u{9}[[],{\u{d}\u{d}\"\\u0061a\"\u{d}:null,\"\\\\\":\"",
+       "wrong 4 at 29, 1.30");
+  Case("\"\\u001F\\/\"\u{9}",
+       "1.1s\"\\u001f/\"\u{9}\"\\u001f/\"\u{9}\"\\u001f/\"");
+  Case("\u{a}:{,}\u{a} ",
+       "wrong 4 at 1, 2.1");
+  Case("{\"doc\":false,\"do\":[[\"\\\"\\u00e9\\\"[1]\",[{\u{9}\"x y\"\u{d}\u{9}:\u{9}null}\u{9}]]]}",
+       "2 false\u{9}");
+  Case("{ \u{d}\"0\"\u{d}\u{9}:{\"\\ud83d\\uDE00\"\u{a}\u{9}:\u{d}\"\u{e9}\u{20ac}\\u001F \\u0000\u{10ffff}\u{e9}\\u001f\",\u{9}\u{a}\"\\\\\":\"",
+       "wrong 4 at 68, 3.6");
+  Case("{\"doc\":\"\u{e9}\u{e9}b\\n \\u000a1{\",\"do\":[[\"\\\"\\u00e9\\\".name\",null],[\"[5].a\",[\u{d}true\u{a},\"\u{feff}\u{10ffff}a\",-9223372036854775808\u{a}\u{d},[] ,\u{9}{\"id\":\u{9}\u{d}\":\u{20ac},\",\u{d} \"[0]\"\u{d}\u{a}:\u{d}\u{a}\"\",  \"aa\": \"\"\u{9}, \"\\\"\":\u{a}\u{9}\"\\\"\\u00001\",\"\\\\\"\u{d}\u{d}:\"\"}]],[\"\\\"\\ud83d\\ude00\\\"[2][5]\",0.5],[\"\\\"\\u00e9\\\"[5]\",{}],[\"ab[1][0]\"],[\"\"]]}",
+       "2 \"\u{e9}\u{e9}b\\n \\n1{\"\u{9}2 \"\u{e9}\u{e9}b\\n \\n1{\"\u{9}2 \"\u{e9}\u{e9}b\\n \\n1{\"\u{9}2 \"\u{e9}\u{e9}b\\n \\n1{\"\u{9}2 \"\u{e9}\u{e9}b\\n \\n1{\"\u{9}0 \u{9}");
+  Case("\u{9}{\u{a} \"name\"\u{d}:\u{d}\u{a}true\u{d},\"\\uD83D\\ude00\"\u{9}\u{9}: 123456789012345678901234567890\u{a}\u{a}}\u{d}",
+       "1.2{name:2.2true,\"\u{1f600}\":3.7i123456789012345678901234567890!=45f8ee90ff6c373e}\u{9}{\"name\":true,\"\u{1f600}\":123456789012345678901234567890}\u{9}{\u{1}  \"name\": true,\u{1}  \"\u{1f600}\": 123456789012345678901234567890\u{1}}");
+  Case("{\"0\"\u{9}\u{a}:\u{a}\"\",\u{a}\"a.b\"\u{d}:  \"\\u0061\u{feff}\u{ffff}\\u01f\u{2028}\\u0062\\\"\\\\\",\"-\":\"\\u00E9\\ufeff\u{10ffff}\",\u{a}\"c\" :-4.6250589007415226e-39\u{a}\u{9},\"\":\u{9}\u{9}\"\\u000A\u{ffff}\"}\u{a}",
+       "wrong 4 at 39, 4.24");
+  Case("-Infinity1e400\u{9}",
+       "wrong 4 at 1, 1.2");
+  Case("{\"doc\":null,\"do\":[[\"'0'.a\",\"x\"],[\"A\",\"x\"],[\"[5][3].\\\"\\\\\\\\\\\"\"],[\"\\\"\\u00e9\\\"\"],[\"'\\n'\",true],[\"ab.a\"]]}",
+       "0 {\"0\":{\"a\":\"x\"}}\u{9}0 {\"0\":{\"a\":\"x\"},\"A\":\"x\"}\u{9}2 {\"0\":{\"a\":\"x\"},\"A\":\"x\"}\u{9}1 {\"0\":{\"a\":\"x\"},\"A\":\"x\"}\u{9}0 {\"0\":{\"a\":\"x\"},\"A\":\"x\",\"\\n\":true}\u{9}1 {\"0\":{\"a\":\"x\"},\"A\":\"x\",\"\\n\":true}\u{9}");
+  Case("\u{d}\u{a}{\"na\\u006de\":\u{9}\"\\u000A\\u0031a\",\u{9}\"\\\\\":\"\\u001Fz\\u0000\",\u{9}\u{9}\"c\" \u{d}: \"\\u007f\\t\"}",
+       "2.1{name:2.2s\"\\u000a1a\",\"\\\\\":2.32s\"\\u001fz\\u0000\",c:2.55s\"\\u007f\\u0009\"}\u{9}{\"name\":\"\\n1a\",\"\\\\\":\"\\u001fz\\u0000\",\"c\":\"\u{7f}\\t\"}\u{9}{\u{1}  \"name\": \"\\n1a\",\u{1}  \"\\\\\": \"\\u001fz\\u0000\",\u{1}  \"c\": \"\u{7f}\\t\"\u{1}}");
+  Case("\"{\\u0000\u{10ffff}\\\"/ \u{e9}:\" \u{d}",
+       "1.1s\"{\\u0000\u{10ffff}\\\"/ \u{e9}:\"\u{9}\"{\\u0000\u{10ffff}\\\"/ \u{e9}:\"\u{9}\"{\\u0000\u{10ffff}\\\"/ \u{e9}:\"");
+  Case("[\"\\\\\"\u{d}]",
+       "1.1[1.2s\"\\\\\"]\u{9}[\"\\\\\"]\u{9}[\u{1}  \"\\\\\"\u{1}]");
+  Case("{\"doc\":9007199254740993,\"do\":[[\"a[1]\",\"x\"],[\"\",-4.04132094906608e-195],[\"[1][0].\\\"\\\"\",[ ]],[\"\\\"[0]\\\".b\"],[\"c\"],[\"[1]\",1e300]]}",
+       "2 9007199254740993\u{9}0 -4.04132094906608e-195\u{9}2 -4.04132094906608e-195\u{9}2 -4.04132094906608e-195\u{9}2 -4.04132094906608e-195\u{9}2 -4.04132094906608e-195\u{9}");
+  Case("{\"doc\":{},\"do\":[[\"\",\"x\"]]}",
+       "0 \"x\"\u{9}");
+  Case("{\"doc\":-1.4070009540360487e-36,\"do\":[[\"\\\"'\\\"\",-0.0]]}",
+       "2 -1.4070009540360487e-36\u{9}");
+  Case("[\u{d}\u{d}\u{d}\u{a}\"\\u0061\u{1f600}\u{feff}\"\u{9}\u{9},\u{9}[\"\u{20ac}b\\n\u{7f}\u{e9}\u{2028}\u{7f}\\u0000\"\u{d},\"\\n\" \u{9}],\"a:\u{7f}z\u{e9}\u{1f600}a\\t']",
+       "wrong 4 at 56, 2.42");
+  Case("true\u{9}",
+       "1.1true\u{9}true\u{9}true");
+  Case("\u{a}{\u{a}\"\\u0061b\":[-1.20495802681485e-36 ,{}],\"name\":[[ \u{9}\u{a}\u{9}true,\u{9}1e3]\u{9}\u{9},\u{a}[123456789012345678901234567890\u{a}] \u{a},\u{d}\"\\u0000\\t\",\"\",\u{a}null],\u{9}\u{9}\"a\"\u{9}\u{9}:\u{a}\"\"\u{a}\u{9},\"[0]\":\u{9}\u{9}[\u{a}1e-2,\u{9}\u{9}\"\u{2028}z\u{2028}\"\u{9}\u{9}, [\u{d}\u{d}null,\u{a}3.1151141709496255e-98]],\u{a}\"'\":1.8086508832213237e-245}\u{d}\u{a}",
+       "2.1{ab:3.1[3.12f-1.20495802681485e-36=b879a06a5ee50ead,3.35{}],name:3.39[3.47[4.2true,4.8f1e3=408f400000000000],5.1[5.2i123456789012345678901234567890!=45f8ee90ff6c373e],7.3s\"\\u0000\\u0009\",7.14s\"\",8.1null],a:8.9s\"\",\"[0]\":10.3[11.1f1e-2=3f847ae147ae147b,11.8s\"\\u2028z\\u2028\",11.17[11.20null,12.1f3.1151141709496255e-98=2bb108a9b196c626]],\"'\":13.1f1.8086508832213237e-245=d1f9d6727982a6d}\u{9}{\"ab\":[-1.20495802681485e-36,{}],\"name\":[[true,1e3],[123456789012345678901234567890],\"\\u0000\\t\",\"\",null],\"a\":\"\",\"[0]\":[1e-2,\"\u{2028}z\u{2028}\",[null,3.1151141709496255e-98]],\"'\":1.8086508832213237e-245}\u{9}{\u{1}  \"ab\": [\u{1}    -1.20495802681485e-36,\u{1}    {}\u{1}  ],\u{1}  \"name\": [\u{1}    [\u{1}      true,\u{1}      1e3\u{1}    ],\u{1}    [\u{1}      123456789012345678901234567890\u{1}    ],\u{1}    \"\\u0000\\t\",\u{1}    \"\",\u{1}    null\u{1}  ],\u{1}  \"a\": \"\",\u{1}  \"[0]\": [\u{1}    1e-2,\u{1}    \"\u{2028}z\u{2028}\",\u{1}    [\u{1}      null,\u{1}      3.1151141709496255e-98\u{1}    ]\u{1}  ],\u{1}  \"'\": 1.8086508832213237e-245\u{1}}");
+  Case("-4./*252889466399995e-118",
+       "wrong 4 at 3, 1.4");
+  Case("\u{d}{ \"id\"\u{d}\u{9}:4.82648\u{4}7401254e-210,\"[0]\": \u{9}1.5719942376755965e-298\u{9}\u{9}}\u{a}\u{a}",
+       "wrong 4 at 17, 1.18");
+  Case("[\"\u{ffff}\"\u{a},\"\\u00Infinity0A\u{df}\" ]",
+       "wrong 4 at 13, 2.7");
+  Case("\u{9} \"\\ta\\u[00.00\\\"a\u{ffff}\\\\\u{e9}\"",
+       "wrong 4 at 8, 1.9");
+  Case("\u{a}{\u{d} \"x \\u0079\"\u{d}: \u{9}{\u{a}\u{a}\u{d}\u{d}\"a\":[\u{9}]  ,\"c\":\u{d}{\u{9}\"A\"\u{a}: [\"\u{1f600}\u{feff}\"\u{9}],\"\u{e9}\":{ \"ab\":true\u{a}\u{d}, \"aa\": \u{a}true},\"[\\u0030]\":\u{9}[\"\\u007B, \\u001Fa\\uffff\\t\u{7f}\",\u{9}\u{9}\"\" , \u{9}true]\u{9}\u{d}},\u{d}\u{a}\"\\\\\"\u{9}:\u{9}false \u{a},\"x\\u0020\\u0079\":\"\u{20ac}\\u001F\",\u{a}\"\u{e9}\": \u{d}2.9482869982723446e-35} , \u{d}\"\\\"\":\u{9}-1e400,\"b\":{}}\u{9}",
+       "2.1{\"x y\":2.4{a:4.3[],c:4.13{A:4.20[5.4s\"\u{1f600}\\ufeff\"],\"\u{e9}\":5.11{ab:5.17true,aa:6.4true},\"[0]\":7.7[7.20s\"{, \\u001fa\u{ffff}\\u0009\\u007f\",7.49s\"\",7.55true]},\"\\\\\":8.1false,\"x y\":9.2s\"\u{20ac}\\u001f\",\"\u{e9}\":10.1f2.9482869982723446e-35=38c39840199a6239},\"\\\"\":10.34f-1e400!,b:10.47{}}\u{9}{\"x y\":{\"a\":[],\"c\":{\"A\":[\"\u{1f600}\u{feff}\"],\"\u{e9}\":{\"ab\":true,\"aa\":true},\"[0]\":[\"{, \\u001fa\u{ffff}\\t\u{7f}\",\"\",true]},\"\\\\\":false,\"x y\":\"\u{20ac}\\u001f\",\"\u{e9}\":2.9482869982723446e-35},\"\\\"\":-1e400,\"b\":{}}\u{9}{\u{1}  \"x y\": {\u{1}    \"a\": [],\u{1}    \"c\": {\u{1}      \"A\": [\u{1}        \"\u{1f600}\u{feff}\"\u{1}      ],\u{1}      \"\u{e9}\": {\u{1}        \"ab\": true,\u{1}        \"aa\": true\u{1}      },\u{1}      \"[0]\": [\u{1}        \"{, \\u001fa\u{ffff}\\t\u{7f}\",\u{1}        \"\",\u{1}        true\u{1}      ]\u{1}    },\u{1}    \"\\\\\": false,\u{1}    \"x y\": \"\u{20ac}\\u001f\",\u{1}    \"\u{e9}\": 2.9482869982723446e-35\u{1}  },\u{1}  \"\\\"\": -1e400,\u{1}  \"b\": {}\u{1}}");
+  Case("{  \"'\"\u{9} :\"\"\u{d}\u{d},\"\\n\"\u{9}: \"\", \"name\" :\"\u{2028}\",\"\\\"\":\u{a}\"\u{df}a\\/\\u003A\\u007bb\\u001fa\",\"\\uD83D\\ude00\":1e-2\u{d} }\u{9}",
+       "1.1{\"'\":1.4s\"\",\"\\u000a\":1.15s\"\",name:1.26s\"\\u2028\",\"\\\"\":1.38s\"\u{df}a/:{b\\u001fa\",\"\u{1f600}\":2.28f1e-2=3f847ae147ae147b}\u{9}{\"'\":\"\",\"\\n\":\"\",\"name\":\"\u{2028}\",\"\\\"\":\"\u{df}a/:{b\\u001fa\",\"\u{1f600}\":1e-2}\u{9}{\u{1}  \"'\": \"\",\u{1}  \"\\n\": \"\",\u{1}  \"name\": \"\u{2028}\",\u{1}  \"\\\"\": \"\u{df}a/:{b\\u001fa\",\u{1}  \"\u{1f600}\": 1e-2\u{1}}");
+  Case("\u{a}\u{d}{'}",
+       "wrong 4 at 3, 2.3");
+  Case("{\"\\\"\" :\u{9}\u{d}false\u{d},\"\\\\\":\"\",\"\\u005b0]\"\u{9} :\u{d} 4.05922777811418e-195\u{d} ,\u{9}\"b\":false\u{a}\u{d},\"0\"\u{d}\u{a}:\"1\"}",
+       "1.1{\"\\\"\":1.2false,\"\\\\\":1.17s\"\",\"[0]\":1.25f4.05922777811418e-195=1792f6e733763628,b:1.65false,0:2.3s1}\u{9}{\"\\\"\":false,\"\\\\\":\"\",\"[0]\":4.05922777811418e-195,\"b\":false,\"0\":\"1\"}\u{9}{\u{1}  \"\\\"\": false,\u{1}  \"\\\\\": \"\",\u{1}  \"[0]\": 4.05922777811418e-195,\u{1}  \"b\": false,\u{1}  \"0\": \"1\"\u{1}}");
+  Case("\"\\/\u{7f}\"",
+       "1.1s\"/\\u007f\"\u{9}\"/\u{7f}\"\u{9}\"/\u{7f}\"");
+  Case(" \u{d}nul\u{feff} ",
+       "wrong 4 at 5, 1.6");
+  Case("1e-2\u{9}\u{d}",
+       "1.1f1e-2=3f847ae147ae147b\u{9}1e-2\u{9}1e-2");
+  Case("\u{9}null",
+       "1.2null\u{9}null\u{9}null")
+END Cases9;
+
+PROCEDURE Cases10;
+BEGIN
+  Case("\u{a} false",
+       "2.2false\u{9}false\u{9}false");
+  Case(" {\u{d} \u{a}\u{9} ",
+       "wrong 4 at 1, 1.2");
+  Case("{\"doc\":{\u{d}\"b\":\u{a}\u{a}\"\"\u{d}\u{9}},\"do\":[[\"a.'-'\",null],[\"id[0]\",5.299068564994239e-45]]}",
+       "0 {\"b\":\"\",\"a\":{\"-\":null}}\u{9}0 {\"b\":\"\",\"a\":{\"-\":null},\"id\":[5.299068564994239e-45]}\u{9}");
+  Case("\u{a} [\\ud800",
+       "wrong 4 at 3, 2.3");
+  Case("{\"doc\":1.7976931348623159e308,\"do\":[[\"\",{ \u{a}\"\\u0027\":1e-2\u{a} }],[\"b[0].\\\"\\\\\\\"\\\"\"],[\"b\"],[\"0[0].0\",0.5],[\"'0'.aa.\\\"\\\\\\\"\\\"\",\"x\"],[\"\\\"\\u00e9\\\"\",-0.0]]}",
+       "0 {\"'\":1e-2}\u{9}1 {\"'\":1e-2}\u{9}1 {\"'\":1e-2}\u{9}0 {\"'\":1e-2,\"0\":[{\"0\":0.5}]}\u{9}2 {\"'\":1e-2,\"0\":[{\"0\":0.5}]}\u{9}0 {\"'\":1e-2,\"0\":[{\"0\":0.5}],\"\u{e9}\":-0.0}\u{9}");
+  Case("{\"doc\":[\u{9}\u{a}0 \u{9},{ \"\\u002d\"\u{a}:\u{d}{\u{a} \"k\u{2028}\"\u{d} :\"\"},\u{d}\u{a}\"\u{e9}\"\u{d}:\u{a} \"1\"\u{a}, \"\\n\":\u{d}{ \u{9}\"\\u0027\": \"\\n\",\"A\":true\u{d},\"b\":\u{a}\"\u{7f}a \",\u{9}\"aa\": \"{\u{10ffff}\",\"\u{1f600}\":\"\\\"\u{10ffff}\u{e9}\u{10ffff}\u{20ac}\\u007f\\u0000 \"}},\u{d}{\"id\"\u{a}: \u{d}{}}],\"do\":[[\"[2][1]\",[\u{9}\u{d}\u{a}{\u{d}}]],[\"-\"],[\"[3]\",true]]}",
+       "2 [0,{\"-\":{\"k\u{2028}\":\"\"},\"\u{e9}\":\"1\",\"\\n\":{\"'\":\"\\n\",\"A\":true,\"b\":\"\u{7f}a \",\"aa\":\"{\u{10ffff}\",\"\u{1f600}\":\"\\\"\u{10ffff}\u{e9}\u{10ffff}\u{20ac}\u{7f}\\u0000 \"}},{\"id\":{}}]\u{9}2 [0,{\"-\":{\"k\u{2028}\":\"\"},\"\u{e9}\":\"1\",\"\\n\":{\"'\":\"\\n\",\"A\":true,\"b\":\"\u{7f}a \",\"aa\":\"{\u{10ffff}\",\"\u{1f600}\":\"\\\"\u{10ffff}\u{e9}\u{10ffff}\u{20ac}\u{7f}\\u0000 \"}},{\"id\":{}}]\u{9}0 [0,{\"-\":{\"k\u{2028}\":\"\"},\"\u{e9}\":\"1\",\"\\n\":{\"'\":\"\\n\",\"A\":true,\"b\":\"\u{7f}a \",\"aa\":\"{\u{10ffff}\",\"\u{1f600}\":\"\\\"\u{10ffff}\u{e9}\u{10ffff}\u{20ac}\u{7f}\\u0000 \"}},{\"id\":{}},true]\u{9}");
+  Case("null\u{9} ",
+       "1.1null\u{9}null\u{9}null");
+  Case("\u{a}\u{a}\"\"\u{e9}\u{df}\"\u{d}",
+       "wrong 4 at 4, 3.3");
+  Case("{\"[0]\":\u{d}null,\u{d}\u{a}\"'\":\u{a}\u{a}[\u{d} {\u{d}\u{9}\u{a}\u{d}\"a\"\u{a}\u{d}:{\"x y\":\u{a}\u{d}-0.0013710057973434582}}\u{a}\u{a}]}",
+       "1.1{\"[0]\":1.2null,\"'\":2.1[4.4{a:5.2{\"x y\":6.4f-0.0013710057973434582=bf56766a43fb5b27}}]}\u{9}{\"[0]\":null,\"'\":[{\"a\":{\"x y\":-0.0013710057973434582}}]}\u{9}{\u{1}  \"[0]\": null,\u{1}  \"'\": [\u{1}    {\u{1}      \"a\": {\u{1}        \"x y\": -0.0013710057973434582\u{1}      }\u{1}    }\u{1}  ]\u{1}}");
+  Case("[\"\\u00DF\",\u{d}\u{d}\"\u{e9}\u{df}1\"]",
+       "1.1[1.2s\"\u{df}\",1.13s\"\u{e9}\u{df}1\"]\u{9}[\"\u{df}\",\"\u{e9}\u{df}1\"]\u{9}[\u{1}  \"\u{df}\",\u{1}  \"\u{e9}\u{df}1\"\u{1}]");
+  Case("false",
+       "1.1false\u{9}false\u{9}false");
+  Case("{ \u{a}\u{a} \"a.\\u0062\":\u{9}\"\u{2028}\u{2028}:\", \u{d}\"id\"\u{9}:\u{9}null }",
+       "1.1{\"a.b\":3.2s\"\\u2028\\u2028:\",id:3.22null}\u{9}{\"a.b\":\"\u{2028}\u{2028}:\",\"id\":null}\u{9}{\u{1}  \"a.b\": \"\u{2028}\u{2028}:\",\u{1}  \"id\": null\u{1}}");
+  Case("\u{a}\u{9}2.2409477270181016e-161\u{9} ",
+       "2.2f2.2409477270181016e-161=1e9429e5b4b5d120\u{9}2.2409477270181016e-161\u{9}2.2409477270181016e-161");
+  Case("{\u{9}\u{d}\"aa\"\u{a}:\u{d}\"\u{1f600}\\\"\\uffff\"\u{9}}",
+       "1.1{aa:1.4s\"\u{1f600}\\\"\u{ffff}\"}\u{9}{\"aa\":\"\u{1f600}\\\"\u{ffff}\"}\u{9}{\u{1}  \"aa\": \"\u{1f600}\\\"\u{ffff}\"\u{1}}");
+  Case("\"\u{10ffff}",
+       "wrong 4 at 0, 1.1");
+  Case("false\u{a}",
+       "1.1false\u{9}false\u{9}false");
+  Case("[\"\u{ffff}\u{feff}\" \u{9},-2.258424449206195e-129\u{d}]  ",
+       "1.1[1.2s\"\u{ffff}\\ufeff\",1.9f-2.258424449206195e-129=a5390c265877de30]\u{9}[\"\u{ffff}\u{feff}\",-2.258424449206195e-129]\u{9}[\u{1}  \"\u{ffff}\u{feff}\",\u{1}  -2.258424449206195e-129\u{1}]");
+  Case("{\u{a}\u{a}\"\\u0063\":\"\u{1f600}\\n\u{feff}\\u001f\u{ffff}z\u{1f600}\u{e9}\",\"ab\"\u{a}\u{a}:\u{9} \"\u{2028}\u{e9}\\u0009\\u0000\u{e9}a\\u007B\\u0031\"\u{9}}",
+       "1.1{c:3.1s\"\u{1f600}\\u000a\\ufeff\\u001f\u{ffff}z\u{1f600}\u{e9}\",ab:3.27s\"\\u2028\u{e9}\\u0009\\u0000\u{e9}a{1\"}\u{9}{\"c\":\"\u{1f600}\\n\u{feff}\\u001f\u{ffff}z\u{1f600}\u{e9}\",\"ab\":\"\u{2028}\u{e9}\\t\\u0000\u{e9}a{1\"}\u{9}{\u{1}  \"c\": \"\u{1f600}\\n\u{feff}\\u001f\u{ffff}z\u{1f600}\u{e9}\",\u{1}  \"ab\": \"\u{2028}\u{e9}\\t\\u0000\u{e9}a{1\"\u{1}}");
+  Case("{\"doc\":[],\"do\":[[\"\\\"'\\\"\",[9007199254740993,\u{d}[\u{d} -0.2010238837626333\u{a}\u{a},\u{9}\"\\u0000\"]  ]]]}",
+       "2 []\u{9}");
+  Case(" {\u{d}\"0\":\u{9}true,\"\\u0061.b\"\u{9}:\"\\\"1\",\"x y\":\u{a} 1.2892556544329962e-301\u{9}\u{9},\"\" \u{9}:\u{d}\" ",
+       "wrong 4 at 71, 2.34");
+  Case("-1e400\u{9}",
+       "1.1f-1e400!\u{9}-1e400\u{9}-1e400");
+  Case("{\"doc\":[\u{9}[\u{9}\u{d}[\u{9}1.6909826225075783e-270,\u{9} 1e400, \u{a}\"\u{2028}\",\"\\u001f\u{ffff}\",0e999999999999]\u{9}\u{d},\u{d}[\u{d} \u{a}\"\u{1f600}\"]\u{d}]],\"do\":[[\"-\"],[\"\\\"a.b\\\".''\",1e300],[\"'name'\"],[\"\\\"\\\\\\\\\\\"[0]\",\"x\"],[\"a.\\\"\\\\\\\"\\\"[1]\",1],[\"[2]\",1]]}",
+       "2 [[[1.6909826225075783e-270,1e400,\"\u{2028}\",\"\\u001f\u{ffff}\",0e999999999999],[\"\u{1f600}\"]]]\u{9}2 [[[1.6909826225075783e-270,1e400,\"\u{2028}\",\"\\u001f\u{ffff}\",0e999999999999],[\"\u{1f600}\"]]]\u{9}2 [[[1.6909826225075783e-270,1e400,\"\u{2028}\",\"\\u001f\u{ffff}\",0e999999999999],[\"\u{1f600}\"]]]\u{9}2 [[[1.6909826225075783e-270,1e400,\"\u{2028}\",\"\\u001f\u{ffff}\",0e999999999999],[\"\u{1f600}\"]]]\u{9}2 [[[1.6909826225075783e-270,1e400,\"\u{2028}\",\"\\u001f\u{ffff}\",0e999999999999],[\"\u{1f600}\"]]]\u{9}1 [[[1.6909826225075783e-270,1e400,\"\u{2028}\",\"\\u001f\u{ffff}\",0e999999999999],[\"\u{1f600}\"]]]\u{9}");
+  Case("{\"doc\":{\"aa\":\"\\u001F,\\u0062\u{ffff}{\\\\\\ta\"\u{a}\u{9},\"\u{e9}\"\u{a}: []\u{9}},\"do\":[[\"a.\\\"a.b\\\"\",1e300]]}",
+       "0 {\"aa\":\"\\u001f,b\u{ffff}{\\\\\\ta\",\"\u{e9}\":[],\"a\":{\"a.b\":1e300}}\u{9}");
+  Case("{\"doc\":-9223372036854775808,\"do\":[[\"\\\"[0]\\\".\\\"x y\\\"\",0.5],[\"[3][0]\",-0.0],[\"'x y'.'\\u00e9'\",[\u{d} \u{a}\"\\n\\u0009\\/\\\"/\\u0062\\\"\u{feff}\"\u{9}\u{9},{  \"a\\u002eb\"\u{d} :\u{a}\"/\u{e9}1\"}]]]}",
+       "2 -9223372036854775808\u{9}2 -9223372036854775808\u{9}2 -9223372036854775808\u{9}");
+  Case("[ {\u{d}\"ab\": \u{d}\":1:\"},\u{d} [\u{a} \"   \"\u{9}\u{a},\"\u{20ac}\\\"\"\u{a} ,\u{d}\u{9}\"1\",\"z\"\u{a}\u{d},\"a\\u0009\\u000\"\u{9}] \u{d}]\u{9}",
+       "wrong 4 at 66, 5.16");
+  Case("\u{d}\u{a}{\"\" :{}\u{d} }",
+       "2.1{\"\":2.2{}}\u{9}{\"\":{}}\u{9}{\u{1}  \"\": {}\u{1}}");
+  Case("{ \u{a}\u{d}\"[0\\u005D\":922337203\u{18}854775807 \u{d}}",
+       "wrong 4 at 24, 2.22");
+  Case("{\"\\\"\"\u{d}:null,\"[0\\u005D\":\"\\u0009b\u{e9}\" \u{a},\"'\":\u{a}\u{a}-9223372036854775809}",
+       "1.1{\"\\\"\":1.2null,\"[0]\":1.13s\"\\u0009b\u{e9}\",\"'\":2.2i-9223372036854775809!=c3e0000000000000}\u{9}{\"\\\"\":null,\"[0]\":\"\\tb\u{e9}\",\"'\":-9223372036854775809}\u{9}{\u{1}  \"\\\"\": null,\u{1}  \"[0]\": \"\\tb\u{e9}\",\u{1}  \"'\": -9223372036854775809\u{1}}");
+  Case("[\u{9} true]",
+       "1.1[1.4true]\u{9}[true]\u{9}[\u{1}  true\u{1}]");
+  Case("[1.098713539084507e-46,\"\u{ffff}\",0.0\u{9}\u{a},2.4703282292062327e-324 \u{9},{\"c\":\"\",\"a\":\"\", \u{9}\"\u{1f600}\" :{\u{d} \"\u{e9}\" :{},\u{a}\"\u{1f600}\":\u{a}\"\" \u{a},\u{9}\u{d}\"na\\u006De\":{#\u{a}\"\\uD83D\\uDE00\"\u{9}:\"\"}}}] ",
+       "wrong 4 at 127, 5.17");
+  Case("{\"doc\":true,\"do\":[[\"\",null],[\"[2].\\\"k\\\\u2028\\\"\",null],[\"[5][2]\",-0.0],[\"-\",null],[\"[5]\"]]}",
+       "0 null\u{9}1 null\u{9}1 null\u{9}0 {\"-\":null}\u{9}2 {\"-\":null}\u{9}");
+  Case("\u{9}\u{9}4.910137706744294e-202\u{d}",
+       "1.3f4.910137706744294e-202=16233e4c6768ef41\u{9}4.910137706744294e-202\u{9}4.910137706744294e-202");
+  Case("\u{9}1e-400",
+       "1.2f1e-400!\u{9}1e-400\u{9}1e-400");
+  Case("{\"doc\":1.2953953934820443e-114,\"do\":[[\"[3]\",[[],\u{9}\u{a}[\u{9}\u{d}\"1\u{df},:a\u{1f600}\\n\\u007b\",\"\\u0000a\u{20ac}\",\"\\n\",\"\\u000a,\"\u{9}\u{9},\u{d}\"\\u0009{\"]]],[\"'c'[3]\",{\"\\u0061b\":[]\u{9} }],[\"ab[3].'-'\"],[\"[5].\\\"\\\\u000a\\\"\"],[\"[2][2]\",{\u{a} \"\\n\"\u{9}\u{d}:{\"id\":0},\"'\"\u{a}:1e400\u{d}}]]}",
+       "2 1.2953953934820443e-114\u{9}2 1.2953953934820443e-114\u{9}2 1.2953953934820443e-114\u{9}2 1.2953953934820443e-114\u{9}2 1.2953953934820443e-114\u{9}");
+  Case(" \u{9}{\u{d}\u{a}\"\\u002d\":[ \u{a}\"b\\t\",\"\\\"\u{feff}\" ]\u{a},\u{9}\"aa\":{\"[b\":\u{d} \"\\t\\\"\" ,\u{d} \"k\u{2028}\":\u{9}\"\u{2028}:\\u0000\",\"\u{1f600}\":\"\\u2028\"\u{d},\"name\"\u{d}\u{9}:false\u{9}\u{d},\"\\u000A\"\u{a}:\u{a}\u{d}1e400}\u{9}} ",
+       "1.3{-:2.1[3.1s\"b\\u0009\",3.7s\"\\\"\\ufeff\"],aa:4.3{\"[b\":4.9s\"\\u0009\\\"\",\"k\\u2028\":4.26s\"\\u2028:\\u0000\",\"\u{1f600}\":4.43s\"\\u2028\",name:4.57false,\"\\u000a\":4.74f1e400!}}\u{9}{\"-\":[\"b\\t\",\"\\\"\u{feff}\"],\"aa\":{\"[b\":\"\\t\\\"\",\"k\u{2028}\":\"\u{2028}:\\u0000\",\"\u{1f600}\":\"\u{2028}\",\"name\":false,\"\\n\":1e400}}\u{9}{\u{1}  \"-\": [\u{1}    \"b\\t\",\u{1}    \"\\\"\u{feff}\"\u{1}  ],\u{1}  \"aa\": {\u{1}    \"[b\": \"\\t\\\"\",\u{1}    \"k\u{2028}\": \"\u{2028}:\\u0000\",\u{1}    \"\u{1f600}\": \"\u{2028}\",\u{1}    \"name\": false,\u{1}    \"\\n\": 1e400\u{1}  }\u{1}}");
+  Case("\u{d}3.0E0",
+       "1.2f3.0E0=4008000000000000\u{9}3.0E0\u{9}3.0E0");
+  Case("{\"doc\":{},\"do\":[[\"\\\"\\\\u000a\\\"\",\" {\u{ffff}\\udbff\\uDFFF\\u001F\u{10ffff}\\u001F:\"],[\"a[2]\",\"x\"],[\"ab\"],[\"[5].aa\",5.3689136399890015e-109],[\"\",true],[\"'c'\",-0.0]]}",
+       "0 {\"\\n\":\" {\u{ffff}\u{10ffff}\\u001f\u{10ffff}\\u001f:\"}\u{9}1 {\"\\n\":\" {\u{ffff}\u{10ffff}\\u001f\u{10ffff}\\u001f:\"}\u{9}1 {\"\\n\":\" {\u{ffff}\u{10ffff}\\u001f\u{10ffff}\\u001f:\"}\u{9}2 {\"\\n\":\" {\u{ffff}\u{10ffff}\\u001f\u{10ffff}\\u001f:\"}\u{9}0 true\u{9}2 true\u{9}");
+  Case("\u{d}{\u{9}\"a\":\u{9}\u{a}\"\\u2028\\u001F\"}",
+       "1.2{a:1.4s\"\\u2028\\u001f\"}\u{9}{\"a\":\"\u{2028}\\u001f\"}\u{9}{\u{1}  \"a\": \"\u{2028}\\u001f\"\u{1}}");
+  Case("{\"doc\":-0,\"do\":[[\"a.-.'name'\",[\u{d}\u{9} \u{a}\" \\/\"\u{9}\u{9}]],[\"b[0].'\\n'\"],[\"\",[]],[\"\\\"\\u00e9\\\"\",\",\"],[\"[2][0]\"],[\"\"]]}",
+       "2 -0\u{9}2 -0\u{9}0 []\u{9}2 []\u{9}1 []\u{9}0 \u{9}");
+  Case(" 1.7976931348623157e308\u{9}",
+       "1.2f1.7976931348623157e308=7fefffffffffffff\u{9}1.7976931348623157e308\u{9}1.7976931348623157e308");
+  Case("{\"doc\":\" \\\"\",\"do\":[[\"\\\"\\\\u000a\\\"\",true],[\"name[1]\",-0.0],[\"\\\"k\\\\u2028\\\".\\\"\\\\u000a\\\"[0]\",[\u{d}\u{d}[  \u{9}null\u{9},\"\"\u{d},\"z 1\"\u{d}\u{9}]\u{9},\u{a} {\u{9}\u{a}\u{a}\"-\":\"\u{10ffff},\",\"a.b\":\u{a}\"\u{20ac}\"} ,\u{9}\"b\"\u{a}]],[\"\",1e300]]}",
+       "2 \" \\\"\"\u{9}2 \" \\\"\"\u{9}2 \" \\\"\"\u{9}0 1e300\u{9}");
+  Case("\u{9} [\"\\/\\/\\/\\uD83D\\ude00\\u0009,\u{feff}z\"]",
+       "1.3[1.4s\"///\u{1f600}\\u0009,\\ufeffz\"]\u{9}[\"///\u{1f600}\\t,\u{feff}z\"]\u{9}[\u{1}  \"///\u{1f600}\\t,\u{feff}z\"\u{1}]");
+  Case("{\u{d}\"-\" \u{9}:\u{d}-1.7400833372276594e-144\u{d}\u{a},\"a\"\u{9}:\u{9}\u{a}{\u{9}\u{d}\"c\":-1.4209189671652852e-145,\"aa\"\u{a}\u{d}:[\u{d}\u{d}[2.6752474344511504e-154\u{9}, \u{d}\"a\",\"\\u2028\",\u{9}\u{a}\"\u{e9},\"\u{d}\u{9},\u{a}\u{a}\"\"\u{a}\u{a}],\u{d}\u{d}{\u{d} \"A\"  :\"/\"\u{d} ,\u{a}\u{a}\"-\":\"\",\u{a}\"aa\":9223372036854775808\u{d}}] }}",
+       "1.1{-:1.3f-1.7400833372276594e-144=a215ba791cfe9166,a:2.2{c:3.4f-1.4209189671652852e-145=a1dc63891ee4e4a6,aa:3.33[4.6[4.7f2.6752474344511504e-154=200cb2034f777c79,4.34sa,4.38s\"\\u2028\",5.1s\"\u{e9},\",7.1s\"\"],9.5{A:9.8s\"/\",-:11.1s\"\",aa:12.1i9223372036854775808!=43e0000000000000}]}}\u{9}{\"-\":-1.7400833372276594e-144,\"a\":{\"c\":-1.4209189671652852e-145,\"aa\":[[2.6752474344511504e-154,\"a\",\"\u{2028}\",\"\u{e9},\",\"\"],{\"A\":\"/\",\"-\":\"\",\"aa\":9223372036854775808}]}}\u{9}{\u{1}  \"-\": -1.7400833372276594e-144,\u{1}  \"a\": {\u{1}    \"c\": -1.4209189671652852e-145,\u{1}    \"aa\": [\u{1}      [\u{1}        2.6752474344511504e-154,\u{1}        \"a\",\u{1}        \"\u{2028}\",\u{1}        \"\u{e9},\",\u{1}        \"\"\u{1}      ],\u{1}      {\u{1}        \"A\": \"/\",\u{1}        \"-\": \"\",\u{1}        \"aa\": 9223372036854775808\u{1}      }\u{1}    ]\u{1}  }\u{1}}");
+  Case("\"\\u007F \" ",
+       "1.1s\"\\u007f \"\u{9}\"\u{7f} \"\u{9}\"\u{7f} \"");
+  Case("\u{9}\u{9}{\"c\":\"\\u001f:\"}\u{a} ",
+       "1.3{c:1.4s\"\\u001f:\"}\u{9}{\"c\":\"\\u001f:\"}\u{9}{\u{1}  \"c\": \"\\u001f:\"\u{1}}");
+  Case("1.943731950425984e-66",
+       "1.1f1.943731950425984e-66=324a33928bb092f8\u{9}1.943731950425984e-66\u{9}1.943731950425984e-66");
+  Case(" null",
+       "1.2null\u{9}null\u{9}null");
+  Case("\"\\u009\"",
+       "wrong 4 at 6, 1.7");
+  Case("-1.3335827050853904e-175 ",
+       "1.1f-1.3335827050853904e-175=9ba0e338707e620c\u{9}-1.3335827050853904e-175\u{9}-1.3335827050853904e-175");
+  Case("\u{9}\u{9}9007199254740993",
+       "1.3i9007199254740993=9007199254740993=4340000000000000\u{9}9007199254740993\u{9}9007199254740993")
+END Cases10;
+
+PROCEDURE Cases11;
+BEGIN
+  Case("[\"b\u{feff}{-Infinity\" ]",
+       "1.1[1.2s\"b\\ufeff{-Infinity\"]\u{9}[\"b\u{feff}{-Infinity\"]\u{9}[\u{1}  \"b\u{feff}{-Infinity\"\u{1}]");
+  Case("\u{9}[true,\u{a}\"\\\\\",\"\u{df}\",\"\u{7f}\\u0000\u{e9} \\\"\\\"b\u{10ffff}\",\"{\u{20ac}\"  ]\u{d}",
+       "1.2[1.3true,2.1s\"\\\\\",2.6s\"\u{df}\",2.10s\"\\u007f\\u0000\u{e9} \\\"\\\"b\u{10ffff}\",2.28s\"{\u{20ac}\"]\u{9}[true,\"\\\\\",\"\u{df}\",\"\u{7f}\\u0000\u{e9} \\\"\\\"b\u{10ffff}\",\"{\u{20ac}\"]\u{9}[\u{1}  true,\u{1}  \"\\\\\",\u{1}  \"\u{df}\",\u{1}  \"\u{7f}\\u0000\u{e9} \\\"\\\"b\u{10ffff}\",\u{1}  \"{\u{20ac}\"\u{1}]");
+  Case("{\"doc\":[\u{a}\u{a}\"/{\"],\"do\":[[\"'ab'.\\\"'\\\"[0]\",true],[\"[0]\",{\u{a} \"\\\\\":[\u{d}\",\",\"z\u{e9}:{\u{e9}\u{10ffff}\\u001Fa\",null,\"\u{e9}\",\"\\u0061\"]\u{d},\u{d}\"\\u0027\":[\u{9}\u{d}\"\u{df}\\u0061\",\"\\u00e9 b ,\u{20ac}a,\"\u{a},\u{9}\"\\nz\\u007F\",\u{a}null ,false]\u{a},\u{9}\"x y\"\u{d}\u{d}:-9223372036854775808,\"\\\"\":[true\u{a}\u{d}, \u{9}1.0,\"\u{2028}b\",\u{a}5e-324,\"\u{feff}\u{ffff}\"]\u{d}\u{a},\"\u{1f600}\": 9007199254740993}]]}",
+       "2 [\"/{\"]\u{9}0 [{\"\\\\\":[\",\",\"z\u{e9}:{\u{e9}\u{10ffff}\\u001fa\",null,\"\u{e9}\",\"a\"],\"'\":[\"\u{df}a\",\"\u{e9} b ,\u{20ac}a,\",\"\\nz\u{7f}\",null,false],\"x y\":-9223372036854775808,\"\\\"\":[true,1.0,\"\u{2028}b\",5e-324,\"\u{feff}\u{ffff}\"],\"\u{1f600}\":9007199254740993}]\u{9}");
+  Case("[ -3.476205721330895e-226,\u{a}\u{9}false\u{9}]\u{d}",
+       "1.1[1.3f-3.476205721330895e-226=9120784e7479e723,2.2false]\u{9}[-3.476205721330895e-226,false]\u{9}[\u{1}  -3.476205721330895e-226,\u{1}  false\u{1}]");
+  Case("{\"doc\":[\":\\/\\t\",\",b\u{df}\\u0009\\/\\u0000\\u0000\u{7f}\",[\u{a}]],\"do\":[[\"id.aa.A\",[[\"\\\"\u{1f600}\u{7f}\u{ffff}\u{1f600}\\/\\/\u{df}\",\u{9}\":z\u{7f}\"  ,1.7623071879462905e-255]]],[\"[3][3]\"]]}",
+       "2 [\":/\\t\",\",b\u{df}\\t/\\u0000\\u0000\u{7f}\",[]]\u{9}1 [\":/\\t\",\",b\u{df}\\t/\\u0000\\u0000\u{7f}\",[]]\u{9}");
+  Case("{\"doc\":{\u{9}\u{9}},\"do\":[[\"\\\"[0]\\\"\",null],[\"\",{\"k\u{2028}\":\u{a}[  \u{d}\"\\u0000\"]\u{9},\"-\":1.7305718277354764e-223,\"\\\\\":{\"\\u000A\"\u{d}:\"1,\\u0062\", \"A\"\u{d}:\"{/\"\u{d}\u{9},\"-\":\"\\t\u{ffff}\\u0009\"} \u{d}}],[\"'\\\\'[0]\"],[\"b[3]\",\"\u{e9}\"]]}",
+       "0 {\"[0]\":null}\u{9}0 {\"k\u{2028}\":[\"\\u0000\"],\"-\":1.7305718277354764e-223,\"\\\\\":{\"\\n\":\"1,b\",\"A\":\"{/\",\"-\":\"\\t\u{ffff}\\t\"}}\u{9}2 {\"k\u{2028}\":[\"\\u0000\"],\"-\":1.7305718277354764e-223,\"\\\\\":{\"\\n\":\"1,b\",\"A\":\"{/\",\"-\":\"\\t\u{ffff}\\t\"}}\u{9}1 {\"k\u{2028}\":[\"\\u0000\"],\"-\":1.7305718277354764e-223,\"\\\\\":{\"\\n\":\"1,b\",\"A\":\"{/\",\"-\":\"\\t\u{ffff}\\t\"}}\u{9}");
+  Case("\u{d}\u{d}\"\\u000A\"",
+       "1.3s\"\\u000a\"\u{9}\"\\n\"\u{9}\"\\n\"");
+  Case("\u{d} f[alse\u{d}\u{a}",
+       "wrong 4 at 3, 1.4");
+  Case("{\"doc\":4.390586936312188e-69,\"do\":[[\"[2][1][3]\",true],[\"name\",null]]}",
+       "2 4.390586936312188e-69\u{9}2 4.390586936312188e-69\u{9}");
+  Case("\"Infinity\\u0031\\u002c\u{20ac}\u{2028}\u{1f600}\u{20ac}{\"",
+       "1.1s\"Infinity1,\u{20ac}\\u2028\u{1f600}\u{20ac}{\"\u{9}\"Infinity1,\u{20ac}\u{2028}\u{1f600}\u{20ac}{\"\u{9}\"Infinity1,\u{20ac}\u{2028}\u{1f600}\u{20ac}{\"");
+  Case(" \u{9}\"\u{1f600}/\u{e9}\\\\\\u00E9\u{feff}:a\"",
+       "1.3s\"\u{1f600}/\u{e9}\\\\\u{e9}\\ufeff:a\"\u{9}\"\u{1f600}/\u{e9}\\\\\u{e9}\u{feff}:a\"\u{9}\"\u{1f600}/\u{e9}\\\\\u{e9}\u{feff}:a\"");
+  Case("\\u003",
+       "wrong 4 at 0, 1.1");
+  Case("{\"doc\":[null],\"do\":[[\"a.\\\"[0]\\\"\",1],[\"'c'\",true]]}",
+       "2 [null]\u{9}2 [null]\u{9}");
+  Case("-2.70765",
+       "1.1f-2.70765=c005a94467381d7e\u{9}-2.70765\u{9}-2.70765");
+  Case("[\u{d}\u{a}\"\"\u{9},\u{9}\"{tru\u{20ac}\u{1f600}\"]",
+       "1.1[2.1s\"\",2.6s\"{tru\u{20ac}\u{1f600}\"]\u{9}[\"\",\"{tru\u{20ac}\u{1f600}\"]\u{9}[\u{1}  \"\",\u{1}  \"{tru\u{20ac}\u{1f600}\"\u{1}]");
+  Case("-1.2946677667515247e-262",
+       "1.1f-1.2946677667515247e-262=89904e98b8533209\u{9}-1.2946677667515247e-262\u{9}-1.2946677667515247e-262");
+  Case("\u{a}100000000000000000000",
+       "2.1i100000000000000000000!=4415af1d78b58c40\u{9}100000000000000000000\u{9}100000000000000000000");
+  Case("{\"doc\":true,\"do\":[[\"[3]\",1],[\"\\\"\\\"[1]\",1e300],[\"[0]\",1],[\"\\\"a.b\\\".'aa'\",0.5],[\"A\",123456789012345678901234567890],[\"0.A.\\\"\\u00e9\\\"\",true]]}",
+       "2 true\u{9}2 true\u{9}2 true\u{9}2 true\u{9}2 true\u{9}2 true\u{9}");
+  Case("[\u{9} true,{\u{9} \"k\u{2028}\": \u{9}-2.8445358258502544e-70 \u{9},\"a\":\u{a}\u{d}true} ,t",
+       "wrong 4 at 59, 2.9");
+  Case("-4.802427501515855e-10",
+       "1.1f-4.802427501515855e-10=be008042890a67e9\u{9}-4.802427501515855e-10\u{9}-4.802427501515855e-10");
+  Case("{\u{9}\u{a}}\u{a}",
+       "1.1{}\u{9}{}\u{9}{}");
+  Case("\u{a}\u{d}2.5522443/*64684275e-118",
+       "wrong 4 at 11, 2.11");
+  Case("{\"doc\":false,\"do\":[[\"\\\"\\u00e9\\\"[0].\\\"\\u00e9\\\"\",null],[\"\",[1e3\u{9},\u{a}[\u{d}]\u{9},\u{d}\u{a}[\"\\uFEFF \u{10ffff}\",\"\",false] \u{a},-3.18100690116458e-140\u{d}\u{9},[\u{a} \u{d}\"z\", true,\"{\\u0000\\u0000{\u{ffff}\\uD83D\\uDE00\u{feff}\\n\"\u{9}, \u{a}9.198058740398128e-227\u{9},\u{9}\u{d}\"{\\u0062\\\\\"]\u{9}\u{9}]],[\"\",\"x\"],[\"'k\\u2028'[5]\",1.8423591917577482e-128]]}",
+       "2 false\u{9}0 [1e3,[],[\"\u{feff} \u{10ffff}\",\"\",false],-3.18100690116458e-140,[\"z\",true,\"{\\u0000\\u0000{\u{ffff}\u{1f600}\u{feff}\\n\",9.198058740398128e-227,\"{b\\\\\"]]\u{9}0 \"x\"\u{9}2 \"x\"\u{9}");
+  Case("{\u{9}\"\\u000A\"\u{9}\u{a}:\"{:\"\u{9},\u{9} \"ab\":true\u{a}\u{a}}",
+       "1.1{\"\\u000a\":1.3s\"{:\",ab:2.10true}\u{9}{\"\\n\":\"{:\",\"ab\":true}\u{9}{\u{1}  \"\\n\": \"{:\",\u{1}  \"ab\": true\u{1}}");
+  Case("{\"doc\":\"\",\"do\":[[\"[5]\",0.5],[\"\",5e-324],[\"[1].\\\"\\ud83d\\ude00\\\".'0'\"]]}",
+       "2 \"\"\u{9}0 5e-324\u{9}2 5e-324\u{9}");
+  Case("{ \u{d}\"\u{e9}\":\"\u{10ffff}{{\u{10ffff}\u{10ffff}\\u002c:\u{ffff}\"\u{d},\u{a}\u{a}\"\\u0041\":\u{d}\u{9}1E+2,\"x\u{9} y\":\"\u{ffff}b\",\"-\":\u{a}\"\\u002c\\u0000{\\\\::{\u{1f600}\",\"\\\"\":\u{d}\"\u{2028}\u{10ffff}\\u2028\\u001fa\u{e9} \\u0061\"} \u{d}",
+       "wrong 4 at 56, 3.19");
+  Case("\u{a}\u{d}null",
+       "2.2null\u{9}null\u{9}null");
+  Case("2.2598819630630448e-72",
+       "1.1f2.2598819630630448e-72=310ff163a1a784bb\u{9}2.2598819630630448e-72\u{9}2.2598819630630448e-72");
+  Case("{\"doc\":\"\\u001f\",\"do\":[[\"\",\"x\"],[\"\",{\u{d}\u{9}\"a\"\u{9}\u{a}:-5.839048400970329e-55\u{9},\"name\":\u{d} { },\u{a}\"A\"\u{a}:{\u{9} \u{9}\"\u{e9}\":null}\u{d}\u{a},\u{9}\u{a}\"k\u{2028}\" :{\u{a}\u{9}\u{d}\"\\\"\":null,\u{9}\"\\u0030\":\u{a}\u{9}\"\"\u{d}\u{d},\u{a}\"b\":\u{d}\u{d}0.0,\"\\\\\":\"\\\\,\u{feff}\",\"\\u006eame\": \" 1\" }\u{a},\"ab\"\u{9}:\"\\\"\\u0031z\u{20ac}\\\"\\t\\u0000\u{2028}\"\u{d} }]]}",
+       "0 \"x\"\u{9}0 {\"a\":-5.839048400970329e-55,\"name\":{},\"A\":{\"\u{e9}\":null},\"k\u{2028}\":{\"\\\"\":null,\"0\":\"\",\"b\":0.0,\"\\\\\":\"\\\\,\u{feff}\",\"name\":\" 1\"},\"ab\":\"\\\"1z\u{20ac}\\\"\\t\\u0000\u{2028}\"}\u{9}");
+  Case("\u{9}\u{a}1.7976931348623159e308",
+       "2.1f1.7976931348623159e308!\u{9}1.7976931348623159e308\u{9}1.7976931348623159e308");
+  Case("[fase,\"\u{feff}\"  ]\u{a}",
+       "wrong 4 at 3, 1.4");
+  Case(" \"1\\\\\\\"\u{ffff}\\ufeff\u{2028}\\u0000/\"",
+       "1.2s\"1\\\\\\\"\u{ffff}\\ufeff\\u2028\\u0000/\"\u{9}\"1\\\\\\\"\u{ffff}\u{feff}\u{2028}\\u0000/\"\u{9}\"1\\\\\\\"\u{ffff}\u{feff}\u{2028}\\u0000/\"");
+  Case("{\"doc\":\"\\u2028\",\"do\":[[\"\\\"\\\\\\\\\\\"\"],[\"name.A \"]]}",
+       "2 \"\u{2028}\"\u{9}3 \"\u{2028}\"\u{9}");
+  Case("{\"doc\":\"\\u001f\\u0000\\na\\u007f\u{7f}\\u0000\u{e9}\",\"do\":[[\"\\\"a.b\\\"..a\"]]}",
+       "3 \"\\u001f\\u0000\\na\u{7f}\u{7f}\\u0000\u{e9}\"\u{9}");
+  Case("\u{a}-4.4784821409715714e-131\u{9}",
+       "2.1f-4.4784821409715714e-131=a4dfc9d5eae29129\u{9}-4.4784821409715714e-131\u{9}-4.4784821409715714e-131");
+  Case("\u{a}\u{9}{ }",
+       "2.2{}\u{9}{}\u{9}{}");
+  Case("\u{a} [ \u{a}\"\\u00001\",[\u{d}\"\\u001f\u{1f600}:\", \"1\u{ffff}\"\u{9} ,\u{9}\u{a}5e-324],{\"\\uD83D\\uDE00\"\u{9}:\"\\\\\\ud83d\\uDE00{\",\"\\\\\":0,\"\\u000a\":\"\",\"c\":\u{9}true,\"A\":\"\"\u{d}\u{9}},[  \",\u{2028}\\t\u{df}\\\"\\n\\u000a{\"\u{9},2.880565662454868e-2",
+       "wrong 4 at 125, 4.83");
+  Case("{\"doc\":[\u{a} 1.6459633604770327e-138  ],\"do\":[[\"\\\"a.b\\\".id.-\",-9.229458007776142e-118],[\"c\",-0.0]]}",
+       "2 [1.6459633604770327e-138]\u{9}2 [1.6459633604770327e-138]\u{9}");
+  Case("\u{9}[\u{a}-9.66512688942[7001e-26",
+       "wrong 4 at 17, 2.15");
+  Case("{\"doc\":false,\"do\":[[\"'k\\u2028'[5]\",\"x\"],[\"\"],[\"\",0e999999999999],[\"b\"]]}",
+       "2 false\u{9}0 \u{9}0 0.0\u{9}2 0.0\u{9}");
+  Case("\u{a}100000000000000000000",
+       "2.1i100000000000000000000!=4415af1d78b58c40\u{9}100000000000000000000\u{9}100000000000000000000");
+  Case("\u{9}\u{a}1.7976931348623157e308\u{d}",
+       "2.1f1.7976931348623157e308=7fefffffffffffff\u{9}1.7976931348623157e308\u{9}1.7976931348623157e308");
+  Case("{ \u{d}\"name\"",
+       "wrong 4 at 0, 1.1");
+  Case("{\"doc\":\"\",\"do\":[[\"[0]\"],[\"\\\"[0]\\\"\",[{\u{9}\u{d}}]],[\"c\",1e300]]}",
+       "2 \"\"\u{9}2 \"\"\u{9}2 \"\"\u{9}");
+  Case("\u{9}\u{a}\"\u{2028}a\u{20ac}\"",
+       "2.1s\"\\u2028a\u{20ac}\"\u{9}\"\u{2028}a\u{20ac}\"\u{9}\"\u{2028}a\u{20ac}\"");
+  Case("\u{d}fale",
+       "wrong 4 at 4, 1.5");
+  Case("\u{a}\u{a}2.4703282292062327e-324",
+       "3.1f2.4703282292062327e-324!\u{9}2.4703282292062327e-324\u{9}2.4703282292062327e-324");
+  Case("\u{a}[1.5096966386989906e-181,2.6376311589286352e-50\u{d}\u{a},100000000000000000000\u{9},{\"'\":false\u{a}\u{9},\u{a}\"\u{e9}\"\u{a}:\"\\\"\",\u{d}\"name\":[[\u{d}\"\\u0000\u{2028}\"  ,\"\"\u{9}\u{9},9223372036854775808],[\u{a}\u{9}\u{9}\"\\u00DF\\u007F\u{1f600}\\u003a\u{7f}\\u000A\\u001F\u{feff}\"\u{9}\u{d}] \u{9}]},\u{9}\"\u{2028}\u{10ffff}1\"]",
+       "2.1[2.2f1.5096966386989906e-181=1a640be2e7f09985,2.26f2.6376311589286352e-50=35a3bcb28e801b6b,3.2i100000000000000000000!=4415af1d78b58c40,3.25{\"'\":3.26false,\"\u{e9}\":5.1s\"\\\"\",name:6.8[6.16[6.18s\"\\u0000\\u2028\",6.30s\"\",6.35i9223372036854775808!=43e0000000000000],6.56[7.3s\"\u{df}\\u007f\u{1f600}:\\u007f\\u000a\\u001f\\ufeff\"]]},7.47s\"\\u2028\u{10ffff}1\"]\u{9}[1.5096966386989906e-181,2.6376311589286352e-50,100000000000000000000,{\"'\":false,\"\u{e9}\":\"\\\"\",\"name\":[[\"\\u0000\u{2028}\",\"\",9223372036854775808],[\"\u{df}\u{7f}\u{1f600}:\u{7f}\\n\\u001f\u{feff}\"]]},\"\u{2028}\u{10ffff}1\"]\u{9}[\u{1}  1.5096966386989906e-181,\u{1}  2.6376311589286352e-50,\u{1}  100000000000000000000,\u{1}  {\u{1}    \"'\": false,\u{1}    \"\u{e9}\": \"\\\"\",\u{1}    \"name\": [\u{1}      [\u{1}        \"\\u0000\u{2028}\",\u{1}        \"\",\u{1}        9223372036854775808\u{1}      ],\u{1}      [\u{1}        \"\u{df}\u{7f}\u{1f600}:\u{7f}\\n\\u001f\u{feff}\"\u{1}      ]\u{1}    ]\u{1}  },\u{1}  \"\u{2028}\u{10ffff}1\"\u{1}]");
+  Case("{\"doc\":-0,\"do\":[[\"[1][5][5]\"],[\"[0]\",true],[\"'\\u00e9'\",[-1e400\u{9}, \u{a}{ \"\\u000A\":-2.1219965403915773e-134,\"ab\":0.1,\"c\":\u{a}-1.2712413874135223e-157\u{9}\u{d}}\u{d}\u{d},\u{a} null]],[\"\",{\"i\\u0064\":\u{d}\u{a}[ \"\u{2028} \",\u{9}\u{9}\"\\n\\u000A\"\u{9}\u{a}]}],[\"[5].\\\"k\\\\u2028\\\"\"],[\"\\\"\\\\u000a\\\".name.b\",0.1]]}",
+       "2 -0\u{9}2 -0\u{9}2 -0\u{9}0 {\"id\":[\"\u{2028} \",\"\\n\\n\"]}\u{9}2 {\"id\":[\"\u{2028} \",\"\\n\\n\"]}\u{9}0 {\"id\":[\"\u{2028} \",\"\\n\\n\"],\"\\n\":{\"name\":{\"b\":0.1}}}\u{9}");
+  Case("9223-Infinity372036854//75807",
+       "wrong 4 at 4, 1.5")
+END Cases11;
+
+PROCEDURE Cases12;
+BEGIN
+  Case("[{\u{9}\u{9}\"x y\":\u{d}\"a\\u0009\\/\" ,\"\\n\":\"\"\u{9}},[] \u{9},false]\u{9}",
+       "1.1[1.2{\"x y\":1.5s\"a\\u0009/\",\"\\u000a\":1.25s\"\"},1.35[],1.40false]\u{9}[{\"x y\":\"a\\t/\",\"\\n\":\"\"},[],false]\u{9}[\u{1}  {\u{1}    \"x y\": \"a\\t/\",\u{1}    \"\\n\": \"\"\u{1}  },\u{1}  [],\u{1}  false\u{1}]");
+  Case("\u{a}\", \" ",
+       "2.1s\", \"\u{9}\", \"\u{9}\", \"");
+  Case("\u{9}{\u{d}}\u{d}",
+       "1.2{}\u{9}{}\u{9}{}");
+  Case("-0.0\u{9}",
+       "1.1f-0.0=8000000000000000\u{9}-0.0\u{9}-0.0");
+  Case("\u{d}{ \u{d}}\u{9}",
+       "1.2{}\u{9}{}\u{9}{}");
+  Case("9223372036854775800",
+       "1.1i9223372036854775800=9223372036854775800=43e0000000000000\u{9}9223372036854775800\u{9}9223372036854775800")
+END Cases12;
+
+PROCEDURE All;
+BEGIN
+  Cases0; Cases1; Cases2; Cases3; Cases4; Cases5; Cases6; Cases7; Cases8; Cases9; Cases10; Cases11; Cases12
+END All;
+
+PROCEDURE File(name: STRING);
+VAR data, one: BYTES; report: Files.Report; at, size, i: INTEGER; block: ARRAY 65536 OF BYTE;
+BEGIN
+  ASSERT(Files.ReadAll(name, 1000000000, data, report) = IO.Ok); at := 0;
+  WHILE at < LEN(data) DO
+    size := data[at] + 256 * (data[at + 1] + 256 * data[at + 2]); INC(at, 4);
+    FOR i := 0 TO size - 1 DO block[i] := data[at + i] END;
+    INC(at, size); ASSERT(Managed.Freeze(block, size, one) = 0);
+    ASSERT(Console.PrintLine(Answer(one)) = 0)
+  END
+END File;
+
+PROCEDURE main(): INTEGER;
+VAR name: STRING;
+BEGIN
+  wrong := 0; IF Process.Argument(0, name) = Process.Ok THEN File(name) ELSE All END; ASSERT(wrong = 0);
+  ASSERT(Console.PrintLine("all checks passed") = 0)
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,328 @@
+MODULE JSON.Document;
+(* Changing a document. A Value never changes in place, so another variable
+   that holds it keeps what it has: each change copies the document. *)
+IMPORT Digits := Text.Format, Math, Real := Text.Real;
+
+TYPE
+  (* A value with all that is in it, as a document of its own. *)
+  OwnJob = RECORD (Job)
+    source: Value; low, width: INTEGER;  (* What is in the value starts at the node low and ends before first + count. *)
+    nodes: BYTES; from, count: INTEGER   (* Its part of the text. *)
+  END;
+
+  ChangeJob = RECORD (Job)
+    nodes, text: BYTES;                (* The document, and after it the new value. *)
+    width: INTEGER;
+    root, item: INTEGER;               (* The last node of each. *)
+    shift: INTEGER;                    (* Where the text of the new value starts. *)
+    target: INTEGER;                   (* The node to replace or remove, or -1. *)
+    remove: BOOLEAN;
+    host: INTEGER;                     (* The object, array or null that gets a new part, or -1. *)
+    path: STRING; rest: INTEGER;       (* The steps from the host on. *)
+    result: Value
+  END;
+
+(* ---- A value of its own ---- *)
+
+(* How many nodes are in v, but for v itself. What is in it was placed after
+   low, and its own parts last. *)
+PROCEDURE Extent(v: Value; low: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF Count(v) > 0 THEN n := v.first + v.count - low END
+RETURN n
+END Extent;
+
+(* Number the nodes and the text anew, from 0. old has the nodes from low on,
+   and as the last one the value itself. *)
+PROCEDURE OwnWork(VAR job: Job; VAR text, stage: ARRAY OF BYTE; VAR items: ARRAY OF Item; VAR nodes, old: ARRAY OF BYTE);
+VAR n, at, low, kind, start, end, first, count, size, parent, w, width: INTEGER;
+
+  (* Widen from start to end by one part of the text. *)
+  PROCEDURE Cover(from, count: INTEGER);
+  BEGIN
+    IF count > 0 THEN
+      IF (start < 0) OR (from < start) THEN start := from END;
+      IF from + count > end THEN end := from + count END
+    END
+  END Cover;
+
+BEGIN
+  low := job(OwnJob).low; n := Extent(job(OwnJob).source, low) + 1; start := -1; end := 0; w := job(OwnJob).source.width; width := job(OwnJob).width;
+  old := Slice(job(OwnJob).source.nodes, low * NodeSize(w), (n - 1) * NodeSize(w)) +
+         Slice(job(OwnJob).source.nodes, job(OwnJob).source.at * NodeSize(w), NodeSize(w));
+  FOR at := 0 TO n - 1 DO
+    IF at < n - 1 THEN Cover(FieldOf(old, w, at, KeyAt), FieldOf(old, w, at, KeySize)) END;
+    kind := KindOf(old, w, at); IF (kind >= String) & (kind <= Float) THEN Cover(FieldOf(old, w, at, FirstAt), FieldOf(old, w, at, CountAt)) END
+  END;
+  IF start < 0 THEN start := 0 END;
+  FOR at := 0 TO n - 1 DO
+    kind := KindOf(old, w, at); first := FieldOf(old, w, at, FirstAt); count := FieldOf(old, w, at, CountAt); size := FieldOf(old, w, at, KeySize);
+    parent := FieldOf(old, w, at, ParentAt); IF parent = job(OwnJob).source.at THEN parent := n - 1 ELSE DEC(parent, low) END;
+    IF at = n - 1 THEN size := 0; parent := at END;
+    IF count = 0 THEN first := 0 ELSIF IsContainer(kind) THEN DEC(first, low) ELSIF (kind >= String) & (kind <= Float) THEN DEC(first, start) END;
+    nodes[at * NodeSize(width)] := kind; PutField(nodes, width, at, ParentAt, parent);
+    PutField(nodes, width, at, LineAt, FieldOf(old, w, at, LineAt)); PutField(nodes, width, at, ColumnAt, FieldOf(old, w, at, ColumnAt));
+    PutField(nodes, width, at, KeySize, size); IF size > 0 THEN size := FieldOf(old, w, at, KeyAt) - start END; PutField(nodes, width, at, KeyAt, size);
+    PutField(nodes, width, at, FirstAt, first); PutField(nodes, width, at, CountAt, count); PutField(nodes, width, at, OrderAt, FieldOf(old, w, at, OrderAt))
+  END;
+  PutField(nodes, width, n - 1, OrderAt, 0);
+  job(OwnJob).nodes := Frozen(nodes, n * NodeSize(width)); job(OwnJob).from := start; job(OwnJob).count := Math.Max(end - start, 0); job.done := TRUE
+END OwnWork;
+
+(* Make v a whole document with places of this width. FALSE without memory. *)
+PROCEDURE Own(VAR v: Value; width: INTEGER): BOOLEAN;
+VAR job: OwnJob; inner, item: Value; i: INTEGER; none: ARRAY 1 OF BYTE; found: BOOLEAN;
+BEGIN
+  job.done := TRUE;
+  IF (v.width # width) OR ((v.at + 1) * NodeSize(width) # LEN(v.nodes)) THEN
+    (* The lowest node is the first child of the first one that has any, all the way down. *)
+    inner := v; job.low := v.first; found := TRUE;
+    WHILE found DO
+      found := FALSE; i := 0;
+      WHILE ~found & Next(inner, i, item) DO found := Count(item) > 0 END;
+      IF found THEN inner := item; job.low := item.first END
+    END;
+    job.done := FALSE; job.source := v; job.width := width; WithNodes(Extent(v, job.low) + 1, 8, job, none, none, OwnWork);
+    IF job.done THEN
+      v.text := Slice(v.text, job.from, job.count); v.nodes := job.nodes; v.width := width; GoTo(v, LEN(v.nodes) DIV NodeSize(width) - 1)
+    END
+  END
+RETURN job.done
+END Own;
+
+(* A document of one value. count is that of a node. *)
+PROCEDURE Leaf(VAR v: Value; kind, count: INTEGER; text: BYTES);
+VAR node: ARRAY 1 + 8 * Fields OF BYTE;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  v.width := WidthFor(LEN(text), 1); node[0] := kind; PutField(node, v.width, 0, CountAt, count);
+  v.nodes := Frozen(node, NodeSize(v.width)); v.text := text; GoTo(v, 0)
+END Leaf;
+
+(* ---- Copying with a change ---- *)
+
+PROCEDURE KeepPart(VAR t: Tree; VAR text: ARRAY OF BYTE; stage: ARRAY OF BYTE; from, count: INTEGER);
+VAR i, used: INTEGER;
+BEGIN
+  used := t.used;
+  FOR i := 0 TO count - 1 DO text[used + i] := stage[from + i] END;
+  t.used := used + count
+END KeepPart;
+
+PROCEDURE End(VAR t: Tree; text: ARRAY OF BYTE; VAR items: ARRAY OF Item; VAR nodes: ARRAY OF BYTE);
+BEGIN ASSERT(Close(t, text, items, nodes, FALSE))
+END End;
+
+(* The node at has the same key in the same object as the target. *)
+PROCEDURE IsTwin(job: ChangeJob; stage, old: ARRAY OF BYTE; at: INTEGER): BOOLEAN;
+VAR a, b, size, i, w, around: INTEGER; same: BOOLEAN;
+BEGIN
+  w := job.width; same := (job.target >= 0) & (at # job.target) & (at # job.root);
+  IF same THEN around := FieldOf(old, w, at, ParentAt); same := (around = FieldOf(old, w, job.target, ParentAt)) & (KindOf(old, w, around) = Map) END;
+  IF same THEN
+    a := FieldOf(old, w, at, KeyAt); b := FieldOf(old, w, job.target, KeyAt); size := FieldOf(old, w, at, KeySize); i := 0;
+    same := size = FieldOf(old, w, job.target, KeySize);
+    WHILE same & (i < size) DO same := stage[a + i] = stage[b + i]; INC(i) END
+  END
+RETURN same
+END IsTwin;
+
+(* Copy the document, with the change, or with inner the new value. stage has
+   the text of both and old the nodes. t.next has the key of the value. *)
+PROCEDURE Copy(VAR job: ChangeJob; inner: BOOLEAN; VAR t: Tree; VAR text, stage: ARRAY OF BYTE; VAR items: ARRAY OF Item;
+               VAR nodes, old: ARRAY OF BYTE);
+VAR top, base, shift, at, parent, kind, first, count, w: INTEGER; down, done: BOOLEAN; blank: Item;
+
+  (* An array or an object for the step of the path at the place pos. *)
+  PROCEDURE Make(pos: INTEGER);
+  BEGIN IF job.path[pos] = "[" THEN Open(t, items, Array) ELSE Open(t, items, Map) END
+  END Make;
+
+  (* The steps of the path that the document does not have, and the new value.
+     The innermost open value is the host. *)
+  PROCEDURE Extend;
+  VAR pos, index, opened, i: INTEGER; key: STRING; name: BYTES;
+  BEGIN
+    pos := job.rest; opened := 0;
+    REPEAT
+      ASSERT(NextStep(job.path, pos, key, index)); t.next := blank;
+      IF index < 0 THEN
+        name := Encoded(key); t.next.key := t.used; t.next.size := LEN(name);
+        FOR i := 0 TO LEN(name) - 1 DO text[t.used + i] := name[i] END; INC(t.used, LEN(name))
+      END;
+      IF pos < LEN(job.path) THEN Make(pos); INC(opened) ELSE Copy(job, TRUE, t, text, stage, items, nodes, old) END
+    UNTIL pos >= LEN(job.path);
+    WHILE opened > 0 DO End(t, text, items, nodes); DEC(opened) END
+  END Extend;
+
+  PROCEDURE Leave(node: INTEGER);
+  BEGIN
+    IF ~inner & (node = job.host) THEN Extend END;
+    End(t, text, items, nodes)
+  END Leave;
+
+BEGIN
+  w := job.width; top := job.root; base := 0; shift := 0;
+  IF inner THEN top := job.item; base := job.root + 1; shift := job.shift END;
+  at := top; down := TRUE; done := FALSE;
+  WHILE ~done DO
+    IF down THEN
+      kind := KindOf(old, w, at); first := FieldOf(old, w, at, FirstAt); count := FieldOf(old, w, at, CountAt); down := FALSE;
+      IF ~inner & (IsTwin(job, stage, old, at) OR job.remove & (at = job.target)) THEN (* leave it out *)
+      ELSE
+        IF at # top THEN
+          t.next := blank; t.next.key := t.used; t.next.size := FieldOf(old, w, at, KeySize);
+          KeepPart(t, text, stage, FieldOf(old, w, at, KeyAt) + shift, t.next.size)
+        END;
+        IF ~inner THEN t.next.line := FieldOf(old, w, at, LineAt); t.next.column := FieldOf(old, w, at, ColumnAt) END;
+        IF ~inner & (at = job.target) THEN
+          t.next.line := 0; t.next.column := 0; Copy(job, TRUE, t, text, stage, items, nodes, old)
+        ELSIF ~inner & (at = job.host) & (kind = Null) THEN Make(job.rest); Leave(at)
+        ELSIF IsContainer(kind) THEN
+          Open(t, items, kind); IF count > 0 THEN at := first + base; down := TRUE ELSE Leave(at) END
+        ELSIF (kind = Boolean) OR (kind = Null) THEN Add(t, items, kind, 0, count)
+        ELSE first := first + shift; Add(t, items, kind, t.used, count); KeepPart(t, text, stage, first, count) END
+      END
+    ELSIF at = top THEN done := TRUE
+    ELSE
+      parent := FieldOf(old, w, at, ParentAt) + base;
+      IF at + 1 < FieldOf(old, w, parent, FirstAt) + base + FieldOf(old, w, parent, CountAt) THEN INC(at); down := TRUE
+      ELSE at := parent; Leave(at) END
+    END
+  END
+END Copy;
+
+PROCEDURE ChangeNodes(VAR job: Job; VAR text, stage: ARRAY OF BYTE; VAR items: ARRAY OF Item; VAR nodes, old: ARRAY OF BYTE);
+VAR t: Tree;
+BEGIN
+  old := job(ChangeJob).nodes; Plant(t, job(ChangeJob).width); Copy(job(ChangeJob), FALSE, t, text, stage, items, nodes, old);
+  Finished(t, text, items, nodes, job(ChangeJob).result); job.done := TRUE
+END ChangeNodes;
+
+PROCEDURE ChangeText(VAR job: Job; VAR text, stage: ARRAY OF BYTE; VAR items: ARRAY OF Item; VAR a, b: ARRAY OF BYTE);
+BEGIN b := job(ChangeJob).text; WithNodes(job(ChangeJob).item + LEN(job(ChangeJob).path) + 2, job(ChangeJob).width, job, a, b, ChangeNodes)
+END ChangeText;
+
+(* Find where the path leads: to a target, or to a host that lacks the rest. *)
+PROCEDURE Aim(doc: Value; path: STRING; VAR job: ChangeJob): INTEGER;
+VAR found: Value; at, before, index, status: INTEGER; key: STRING; valid, beyond: BOOLEAN;
+BEGIN
+  found := doc; at := 0; valid := TRUE; beyond := FALSE; status := Ok; job.host := -1; job.target := -1; job.path := path;
+  WHILE valid & (at < LEN(path)) DO
+    before := at; valid := NextStep(path, at, key, index);
+    IF valid THEN
+      IF status = Ok THEN
+        status := Enter(found, key, index);
+        (* The end of an array is where one more value goes. *)
+        IF status = Missing THEN job.host := found.at; job.rest := before; beyond := (index >= 0) & (index # Count(found)) END
+      ELSIF (status = Missing) & (index > 0) THEN beyond := TRUE END
+    END
+  END;
+  IF ~valid THEN status := InvalidPath ELSIF status = Ok THEN job.target := found.at
+  ELSIF (status = Missing) & ~beyond & ~job.remove THEN status := Ok END
+RETURN status
+END Aim;
+
+PROCEDURE Change(VAR doc: Value; path: STRING; item: Value; remove: BOOLEAN): INTEGER;
+VAR job: ChangeJob; whole, new: Value; none: BYTES; total, status: INTEGER;
+BEGIN
+  whole := doc; new := item; IF whole.kind = None THEN Leaf(whole, Null, 0, none) END;
+  total := LEN(whole.text) + LEN(new.text) + 4 * LEN(path); job.remove := remove; status := NoSpace;
+  job.width := WidthFor(total, whole.at + new.at + LEN(path) + 3); IF (whole.width = 8) OR (new.width = 8) THEN job.width := 8 END;
+  IF Own(whole, job.width) & Own(new, job.width) THEN
+    status := Aim(whole, path, job);
+    IF status = Ok THEN
+      job.root := whole.at; job.item := whole.at + 1 + new.at;
+      job.nodes := whole.nodes + new.nodes; job.text := whole.text + new.text; job.shift := LEN(whole.text);
+      WithText(total, job, ChangeText); IF job.done THEN doc := job.result ELSE status := NoSpace END
+    END
+  END
+RETURN status
+END Change;
+
+(* ---- The calls ---- *)
+
+(** Put a value at `path`, and make the arrays and objects of the path that are not there: with "users[0].name" in an empty object,
+    `users` becomes an array with one object. So a typing mistake in a path makes a new key, without an error.
+
+    It takes the place of the value that is there, or is a new key after the others, or the next item of an array if the index is its
+    Count. A null on the way counts as nothing. A `doc` that nothing was read into becomes a new document. With the empty path, `doc`
+    becomes `item`. If `doc` is a part of a document, it becomes a document of its own, and the other is unchanged.
+
+    If the document was read with `duplicates` and the object has the key more than once, the new value takes the place of the last one, and
+    all the others go.
+
+    Missing for an index beyond the end. WrongType if the path goes through something else, InvalidPath if it is not written as `Get`
+    says, InvalidState for an `item` that nothing was read into, NoSpace without enough memory. `doc` changes only on Ok.
+
+    Every Value that you took from the document before is unchanged, so it does not show the change: take it anew. The rest of the
+    document keeps its order, its numbers as they were written, and its `Line` and `Column`, and `Line` of what is new is 0.
+    Each call copies the whole document. To fill a large one, take a Builder. *)
+PROCEDURE Set*(VAR doc: Value; path: STRING; item: Value): INTEGER;
+VAR status: INTEGER;
+BEGIN IF item.kind = None THEN status := InvalidState ELSE status := Change(doc, path, item, FALSE) END
+RETURN status
+END Set;
+
+PROCEDURE SetLeaf(VAR doc: Value; path: STRING; kind, count: INTEGER; text: BYTES): INTEGER;
+VAR item: Value;
+BEGIN Leaf(item, kind, count, text)
+RETURN Change(doc, path, item, FALSE)
+END SetLeaf;
+
+(** Put an integer at `path`, as `Set` does. *)
+PROCEDURE SetInt*(VAR doc: Value; path: STRING; x: INTEGER): INTEGER;
+VAR digits: ARRAY Digits.IntegerMaxBytes OF BYTE; count: INTEGER;
+BEGIN count := Digits.IntegerBaseBytes(digits, x, 10)
+RETURN SetLeaf(doc, path, Integer, count, Frozen(digits, count))
+END SetInt;
+
+(** Put a float at `path`, as `Set` does, as the shortest number that reads back as the same REAL. InvalidValue for NaN and infinity. *)
+PROCEDURE SetReal*(VAR doc: Value; path: STRING; x: REAL): INTEGER;
+VAR digits: ARRAY Real.MaxBytes OF BYTE; count, status: INTEGER;
+BEGIN
+  count := Real.FormatBytes(digits, x);
+  IF count < 0 THEN status := InvalidValue ELSE status := SetLeaf(doc, path, Float, count, Frozen(digits, count)) END
+RETURN status
+END SetReal;
+
+(** Put a number at `path`, as `Set` does, exactly as it is written in `digits`: "1.10", or an integer of any size. Syntax if that is not a
+    number of JSON. *)
+PROCEDURE SetNumber*(VAR doc: Value; path, digits: STRING): INTEGER;
+VAR kind, status: INTEGER;
+BEGIN
+  IF IsNumber(digits, kind) THEN status := SetLeaf(doc, path, kind, LEN(digits), Encoded(digits)) ELSE status := Syntax END
+RETURN status
+END SetNumber;
+
+(** Put true or false at `path`, as `Set` does. *)
+PROCEDURE SetBool*(VAR doc: Value; path: STRING; x: BOOLEAN): INTEGER;
+VAR none: BYTES;
+BEGIN RETURN SetLeaf(doc, path, Boolean, ORD(x), none)
+END SetBool;
+
+(** Put a string at `path`, as `Set` does. *)
+PROCEDURE SetText*(VAR doc: Value; path, x: STRING): INTEGER;
+VAR text: BYTES;
+BEGIN text := Encoded(x)
+RETURN SetLeaf(doc, path, String, LEN(text), text)
+END SetText;
+
+(** Put null at `path`, as `Set` does. The key stays. `Remove` takes it away. *)
+PROCEDURE SetNull*(VAR doc: Value; path: STRING): INTEGER;
+VAR none: BYTES;
+BEGIN RETURN SetLeaf(doc, path, Null, 0, none)
+END SetNull;
+
+(** Take the value at `path` away: in an object with its key, in an array so that the later items move up. The empty path empties `doc`,
+    whose Kind is then None. If the document was read with `duplicates` and the object has the key more than once, all of them go.
+
+    Missing if there is nothing, and InvalidPath and WrongType as for `Get`. `doc` changes only on Ok. Values that you took before are
+    unchanged, and each call copies the whole document. *)
+PROCEDURE Remove*(VAR doc: Value; path: STRING): INTEGER;
+VAR item, empty: Value; status: INTEGER; none: BYTES;
+BEGIN
+  IF LEN(path) = 0 THEN IF doc.kind = None THEN status := Missing ELSE doc := empty; status := Ok END
+  ELSE Leaf(item, Null, 0, none); status := Change(doc, path, item, TRUE) END
+RETURN status
+END Remove;
+END JSON.Document.

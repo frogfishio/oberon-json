@@ -1,0 +1,274 @@
+(*! Is your file JSON Lines, a log or another file of many JSON values, one after the other? Then you need this one. It cannot append to a
+    file yet. For a file with one document take LoadFile and SaveFile of JSON.Document, and for values that you have as BYTES its
+    ParseNext. *)
+(** Files of many JSON values, one after the other, such as JSON Lines, also called NDJSON. They can be larger than the memory, because
+    only one value is held at a time.
+
+    To write, call `Create`, then `Add` for each value, and then `Finish`. Each value is on a line of its own. This makes a new file in the
+    place of the old one. No call appends to a file: to continue a log, copy the old values with `Next` and `AddValue`, as the example in
+    the README does.
+
+    To read, call `Open`, then `Next` in a WHILE, and then `Close`. A value may also stand on several lines, or several on one.
+    A Writer and a Reader hold an open file, so every one that was opened needs its `Finish`, `Cancel` or `Close`, also after a failure. Do
+    not copy them. The statuses and the Error are those of JSON.Document. *)
+MODULE JSON.Sequence;
+IMPORT D := JSON.Document, Files := IO.Files, IO, Bytes, Managed := Bytes.Managed;
+
+TYPE
+  (** What writes values to a file. A new Writer is ready for `Create`. It keeps the first failure and writes nothing after it, so that
+      no value can be missing in a file that `Finish` accepts. *)
+  Writer* = RECORD
+    file: Files.File; target: Files.Replacement; path: STRING;
+    open: BOOLEAN;
+    block: ARRAY 4096 OF BYTE; used: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+    err: D.Error
+  END;
+
+  (** What reads values from a file. A new Reader is ready for `Open`. *)
+  Reader* = RECORD
+    file: Files.File; path: STRING;
+    open, final: BOOLEAN;                    (* final: the file has no more than what is in held. *)
+    limits: D.Limits;
+    held: BYTES;                             (* A part of the file. The next value, or blanks before it, begins there at at. *)
+    base, baseLine, baseColumn: INTEGER;     (* Where held begins in the file. *)
+    at, line, column: INTEGER;               (* The line and the column in the file belong to at. *)
+    given: INTEGER;                          (* The line of the last value. *)
+    err: D.Error
+  END;
+
+PROCEDURE NoError(path: STRING; VAR err: D.Error);
+VAR blank: D.Error;
+BEGIN err := blank; err.name := path; err.offset := -1
+END NoError;
+
+(* The calls do not fit together. *)
+PROCEDURE Unfit(path: STRING; VAR err: D.Error): INTEGER;
+BEGIN NoError(path, err); err.code := D.InvalidState
+RETURN err.code
+END Unfit;
+
+(* ---- Writing ---- *)
+
+(** Begin a new, empty file. **`Finish` puts it in the place of the old file, and what that had is lost.** To keep it, copy the old values
+    first, with `Open`, `Next` and `AddValue`: until `Finish` the old file is there and can be read. The folder must be there.
+    InvalidState if this Writer already writes a file, which goes on. Otherwise CannotWrite. `err` is always set. *)
+PROCEDURE Create*(VAR w: Writer; path: STRING; VAR err: D.Error): INTEGER;
+VAR report: Files.Report; status: INTEGER;
+BEGIN
+  IF w.open THEN status := Unfit(path, err)
+  ELSE
+    NoError(path, w.err); w.path := path; w.used := 0; status := D.Ok;
+    IF Files.BeginReplace(w.target, w.file, path, report) = IO.Ok THEN w.open := TRUE ELSE status := D.FileFailed(path, report.reason, TRUE, w.err) END;
+    err := w.err
+  END
+RETURN status
+END Create;
+
+PROCEDURE Flush(VAR w: Writer);
+VAR part: Bytes.Range; sent, status: INTEGER;
+BEGIN
+  part.start := 0; part.count := w.used; w.used := 0;
+  IF Files.WriteAllRange(w.file, w.block, part, sent) # IO.Ok THEN status := D.FileFailed(w.path, Files.Reason(w.file), TRUE, w.err) END
+END Flush;
+
+(* A value on a line of its own. No text of a value has a line end that is not escaped. *)
+PROCEDURE WriteLine(VAR w: Writer; v: D.Value);
+VAR data: BYTES; part: Bytes.Range; at, count: INTEGER;
+BEGIN
+  data := D.FormatBytes(v, 0); at := 0; count := LEN(data);
+  WHILE (at < count) & (w.err.code = D.Ok) DO
+    part.start := at; part.count := LEN(w.block) - w.used; IF part.count > count - at THEN part.count := count - at END;
+    ASSERT(Managed.CopyFrom(data, part, w.block, w.used)); INC(w.used, part.count); INC(at, part.count);
+    IF w.used = LEN(w.block) THEN Flush(w) END
+  END;
+  w.block[w.used] := 10; INC(w.used); IF w.used = LEN(w.block) THEN Flush(w) END
+END WriteLine;
+
+(* If the writer cannot take a value, err says why. *)
+PROCEDURE Refuses(VAR w: Writer; VAR err: D.Error): BOOLEAN;
+VAR status: INTEGER;
+BEGIN IF ~w.open & (w.err.code = D.Ok) THEN status := Unfit(w.path, err) ELSE err := w.err END
+RETURN err.code # D.Ok
+END Refuses;
+
+(** Finish the document in `b` and write it as the next value. `b` is empty afterwards, ready for the next one, also after a failure.
+    A mistake in `b` is a failure of the Writer too. InvalidState without `Create`. `err` is always set. *)
+PROCEDURE Add*(VAR w: Writer; VAR b: D.Builder; VAR err: D.Error): INTEGER;
+VAR doc: D.Value;
+BEGIN
+  IF Refuses(w, err) THEN D.Reset(b)
+  ELSE
+    IF D.FinishValue(b, doc, w.err) = D.Ok THEN WriteLine(w, doc) END;
+    w.err.name := w.path; err := w.err
+  END
+RETURN err.code
+END Add;
+
+(** Write a value of a document as the next one, on one line as `Format` does. InvalidState without `Create`, and for a Value that nothing
+    was read into. `err` is always set. *)
+PROCEDURE AddValue*(VAR w: Writer; v: D.Value; VAR err: D.Error): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~Refuses(w, err) THEN
+    IF D.Kind(v) = D.None THEN status := Unfit(w.path, w.err) ELSE WriteLine(w, v) END;
+    err := w.err
+  END
+RETURN err.code
+END AddValue;
+
+(** End the file and give it its name. A file without values is empty, and `Next` reads it as one without values.
+    After a failure, of this or of an earlier call, there is no new file and the old one is as it was. The status is the first failure.
+    The Writer is ready for another `Create`.
+
+    As with SaveFile of JSON.Document, only the owner can read and write the new file, and a link is replaced, not followed. *)
+PROCEDURE Finish*(VAR w: Writer; VAR err: D.Error): INTEGER;
+VAR report: Files.Report; status: INTEGER; blank: Writer;
+BEGIN
+  IF ~Refuses(w, err) & (w.used > 0) THEN Flush(w); err := w.err END;
+  IF w.open THEN
+    IF err.code # D.Ok THEN status := Files.CancelReplace(w.target, report)
+    ELSIF Files.FinishReplace(w.target, report) # IO.Ok THEN status := D.FileFailed(w.path, report.reason, TRUE, err) END
+  END;
+  w := blank
+RETURN err.code
+END Finish;
+
+(** Give up. There is no new file, and the old one is as it was. It does nothing without `Create`. *)
+PROCEDURE Cancel*(VAR w: Writer);
+VAR report: Files.Report; status: INTEGER; blank: Writer;
+BEGIN IF w.open THEN status := Files.CancelReplace(w.target, report) END; w := blank
+END Cancel;
+
+(* ---- Reading ---- *)
+
+(** Open a file as `Open` does, but with your own limits. They hold for each value, not for the file, and `bytes` is also the most that is
+    held in memory of it, about twice. InvalidRange if one of them is below 1. *)
+PROCEDURE OpenWithin*(VAR r: Reader; path: STRING; limits: D.Limits; VAR err: D.Error): INTEGER;
+VAR status: INTEGER; v: D.Value; none: BYTES; blank: Reader;
+BEGIN
+  IF r.open THEN status := Unfit(path, err)
+  ELSE
+    status := D.ParseBytesWithin(none, limits, v, err); err.name := path; r := blank;      (* to check the limits *)
+    IF status # D.InvalidRange THEN
+      status := D.Ok; NoError(path, err);
+      IF Files.OpenRead(r.file, path) = IO.Ok THEN r.open := TRUE; r.limits := limits; r.baseLine := 1; r.baseColumn := 1; r.line := 1; r.column := 1
+      ELSE status := D.FileFailed(path, Files.Reason(r.file), FALSE, err) END
+    END;
+    r.path := path; r.err := err
+  END
+RETURN status
+END OpenWithin;
+
+(** Open a file to read. Each value has the limits of Defaults in JSON.Document.
+    FileMissing or CannotRead, and InvalidState if this Reader already reads a file, which goes on. `err` is always set. *)
+PROCEDURE Open*(VAR r: Reader; path: STRING; VAR err: D.Error): INTEGER;
+VAR limits: D.Limits;
+BEGIN D.Defaults(limits)
+RETURN OpenWithin(r, path, limits, err)
+END Open;
+
+(* Read on until held has twice as much of the file as is left in it, or all. *)
+PROCEDURE Fill(VAR r: Reader);
+CONST Least = 65536;   (* LIMITS.md#first-reading-of-a-value *)
+VAR part: Bytes.Range; rest: BYTES; block: ARRAY 4096 OF BYTE; n, status, want: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+
+  (* In place, because data has the only reference while it grows. *)
+  PROCEDURE Append(VAR data: BYTES; block: ARRAY OF BYTE; count: INTEGER);
+  VAR more, all, none: BYTES;
+  BEGIN ASSERT(Managed.Freeze(block, count, more) = Managed.Ok); all := data; data := none; all := all + more; data := all
+  END Append;
+
+BEGIN
+  want := 2 * (LEN(r.held) - r.at); IF want < Least THEN want := Least END;
+  part.start := r.at;                        (* what is left, and then more of the file *)
+  IF r.at > 0 THEN                           (* A blank stands for all before it: only at the start of a file is a byte order mark skipped. *)
+    block[0] := 32; Append(rest, block, 1); INC(r.base, r.at - 1); r.baseLine := r.line; r.baseColumn := r.column - 1; r.at := 1
+  END;
+  WHILE part.start < LEN(r.held) DO
+    part.count := LEN(r.held) - part.start; IF part.count > LEN(block) THEN part.count := LEN(block) END;
+    ASSERT(Managed.CopyFrom(r.held, part, block, 0)); Append(rest, block, part.count); INC(part.start, part.count)
+  END;
+  status := IO.Ok;
+  WHILE (LEN(rest) < want) & (status = IO.Ok) DO
+    status := Files.ReadSome(r.file, block, 0, LEN(block), n); IF status = IO.Ok THEN Append(rest, block, n) END
+  END;
+  r.held := rest;
+  IF status = IO.End THEN r.final := TRUE
+  ELSIF status # IO.Ok THEN status := D.FileFailed(r.path, Files.Reason(r.file), FALSE, r.err) END
+END Fill;
+
+(* Go on in held to the byte at to. *)
+PROCEDURE GoOn(VAR r: Reader; to: INTEGER);
+VAR i, b, line, column: INTEGER;
+BEGIN
+  line := r.line; column := r.column;
+  FOR i := r.at TO to - 1 DO b := r.held[i]; IF b = 10 THEN INC(line); column := 1 ELSIF (b < 128) OR (b >= 192) THEN INC(column) END END;
+  r.line := line; r.column := column; r.at := to
+END GoOn;
+
+(* Go on to the next value, or to the end of held. *)
+PROCEDURE SkipBlanks(VAR r: Reader);
+VAR i, size: INTEGER;
+BEGIN
+  size := LEN(r.held);
+  IF (r.base = 0) & (r.at = 0) & (size >= 3) & (r.held[0] = 0EFH) & (r.held[1] = 0BBH) & (r.held[2] = 0BFH) THEN r.at := 3 END;   (* LIMITS.md#fixed-by-the-standard *)
+  i := r.at; WHILE (i < size) & ((r.held[i] = 32) OR (r.held[i] = 9) OR (r.held[i] = 10) OR (r.held[i] = 13)) DO INC(i) END;
+  GoOn(r, i)
+END SkipBlanks;
+
+(* The places of r.err count from the start of held. *)
+PROCEDURE Place(VAR r: Reader);
+BEGIN
+  IF r.err.offset >= 0 THEN INC(r.err.offset, r.base) END;
+  IF r.err.line = 1 THEN INC(r.err.column, r.baseColumn - 1) END; IF r.err.line > 0 THEN INC(r.err.line, r.baseLine - 1) END;
+  IF r.err.firstLine = 1 THEN INC(r.err.firstColumn, r.baseColumn - 1) END;
+  IF r.err.firstLine > 0 THEN INC(r.err.firstLine, r.baseLine - 1) END
+END Place;
+
+(* A value and what follows it are whole if this is the last byte of them that was read. Without this, blanks after a value would be held. *)
+PROCEDURE Ends(b: INTEGER): BOOLEAN;
+RETURN (b = 32) OR (b = 9) OR (b = 10) OR (b = 13) OR (b = 34) OR (b = ORD("]")) OR (b = ORD("}"))
+END Ends;
+
+(** Read the next value. FALSE at the end, and then `err` says which end it is:
+
+    err.code = Ok: the file ended after a whole value, or has none. All is well.
+    err.cut: the file ends in the middle of a value, as when a program that wrote it was stopped. err.line, err.column and err.offset are
+    where, in the whole file.
+    Otherwise: the value there is damaged or over a limit, or the file cannot be read. Nothing after it can be read, because nobody knows
+    where the next value begins. All values before it were good.
+
+    The last value needs no line end. So a number that was cut, such as 12 of 1234, is taken for a whole one.
+    `doc` changes only with TRUE. `Line` and `Column` of JSON.Document count from the start of the value, and `Line` here says where that
+    is. After FALSE every further call gives the same again. *)
+PROCEDURE Next*(VAR r: Reader; VAR doc: D.Value; VAR err: D.Error): BOOLEAN;
+VAR found, done: BOOLEAN; status, at: INTEGER; v: D.Value;
+BEGIN
+  found := FALSE; done := r.err.code # D.Ok; IF ~r.open & ~done THEN status := Unfit(r.path, r.err); done := TRUE END;
+  WHILE ~done DO
+    SkipBlanks(r);
+    IF r.at = LEN(r.held) THEN IF r.final THEN done := TRUE ELSE Fill(r); done := r.err.code # D.Ok END
+    ELSE
+      at := r.at; status := D.ParseNextWithin(r.held, r.limits, at, v, r.err);
+      IF (status = D.Ok) & (r.final OR (at < LEN(r.held)) OR Ends(r.held[at - 1])) THEN
+        NoError(r.path, r.err); r.given := r.line; GoOn(r, at); doc := v; found := TRUE; done := TRUE        (* a number or a word at the end of a file is whole *)
+      ELSIF ~r.final & ((status = D.Ok) OR r.err.cut OR (LEN(r.held) - r.err.offset < 4)) THEN   (* LIMITS.md#fixed-by-the-standard *)
+        NoError(r.path, r.err); Fill(r); done := r.err.code # D.Ok        (* It can go on. Or it is wrong, but its first character is cut. *)
+      ELSE Place(r); done := TRUE END
+    END
+  END;
+  r.err.name := r.path; err := r.err
+RETURN found
+END Next;
+
+(** The line of the file, from 1, where the value begins that `Next` gave last, for a message about it. 0 before the first one. *)
+PROCEDURE Line*(r: Reader): INTEGER;
+RETURN r.given
+END Line;
+
+(** Close the file. The Reader is ready for another `Open`. It does nothing if none is open. *)
+PROCEDURE Close*(VAR r: Reader);
+VAR status: INTEGER; blank: Reader;
+BEGIN IF r.open THEN status := Files.Close(r.file) END; r := blank
+END Close;
+END JSON.Sequence.

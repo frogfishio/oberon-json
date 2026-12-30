@@ -1,0 +1,176 @@
+(** JSON, RFC 8259, event by event: read from pieces of input as they come, and write into an array of yours. Nothing needs a heap.
+    For a whole text that is in memory take JSON.Document. It is easier.
+
+    To read, call `Reset`, then `Next` until it gives something else than Ready. To write, declare a `Writer` and call `BeginMap`,
+    `WriteKey`, `WriteInt` and so on one after the other, and `Finish` at the end. A writer appends at `used`, and a failure leaves the
+    array, `used` and the Writer as they were. *)
+MODULE JSON;
+(* The shared names. Reader.ob has the events, Numbers.ob what a number is worth, Writer.ob the writer. *)
+
+CONST
+  (* A status or a kind that JSON.Document has too has the same name and number there, and one that CBOR has too the same as there. *)
+  (** Success. `Ready` is the same number: an event was read. *)
+  Ok* = 0; Ready* = 0;
+  (** The input ended after one whole value. *)
+  End* = 20;
+  (** All input was used up, and more can come. Leave `scratch` as it is, and call again with the next piece. *)
+  NeedMore* = 21;
+  (** The input ends inside the value, and you said that no more will come. *)
+  Truncated* = 22;
+  (** There was nothing but blanks, and you said that no more will come. In a stream of values this is its end. *)
+  Empty* = 30;
+  (** Something follows after the value. *)
+  Trailing* = 29;
+  (** This is not JSON. For `WriteNumber`: this is not a number of JSON. *)
+  Syntax* = 4;
+  (** A string or a key is not UTF-8. *)
+  InvalidUTF8* = 6;
+  (** The number is too large for the variable, or so near to 0 that a REAL would lose it. *)
+  Overflow* = 7;
+  (** A string, a key or a number is longer than `scratch`, or the value is longer than the limit `root`. *)
+  TooLarge* = 8;
+  (** More arrays and objects are open at the same time than the limit `depth`, or for a Writer than MaxDepth. *)
+  TooDeep* = 25;
+  (** The array has no room for what a writer should append. Nothing was written: empty the array, and call again. *)
+  NoSpace* = 10;
+  (** `used` or a Range is outside the array. Nothing changed. *)
+  InvalidRange* = 9;
+  (** The reader was not reset, or it failed before, or it was reset for the other Next. For a writer: this does not belong here, such
+      as a value in an object without a key. *)
+  InvalidState* = 15;
+  (** NaN and infinity, which JSON cannot write. *)
+  InvalidValue* = 16;
+  (** The event is no number, or for `AsInt` one with a part behind the point. *)
+  WrongType* = 2;
+
+  (** The kinds of an Event. `Map` begins an object and `MapEnd` ends it. In between, a `Key` stands before each value. *)
+  Map* = 1; MapEnd* = 16; Key* = 15;
+  (** An array begins, and it ends. *)
+  Array* = 2; ArrayEnd* = 17;
+  (** A string. *)
+  String* = 3;
+  (** `Integer` is a number without a point or an exponent, of any size, and `Float` every other number. JSON itself makes no difference
+      between 100, 100.0 and 1e2, and neither do `AsInt` and `AsReal`. *)
+  Integer* = 4; Float* = 5;
+  (** True or false, and null. *)
+  Boolean* = 6; Null* = 7;
+
+  (** The largest `depth` for `Reset`, and how deep a Writer goes. To read deeper input, take `ResetWithStack`. *)
+  MaxDepth* = 4096;   (* LIMITS.md#depth-without-a-heap *)
+
+  (* What may come next in the input or the output. *)
+  AtValue = 0; AtFirst = 1; AtFirstKey = 2; AtKey = 3; AtColon = 4; AtComma = 5; AtEnd = 6;
+
+  (* What the reader is in the middle of. *)
+  Between = 0; InText = 1; InEscape = 2; InHex = 3; WantSlash = 4; WantU = 5; InNumber = 6; InWord = 7;
+
+  (* The parts of a number. *)
+  Sign = 1; Zero = 2; Whole = 3; Point = 4; Fraction = 5; Exponent = 6; ExponentSign = 7; ExponentDigits = 8;
+
+  Idle = 0; Running = 1; Failed = 2; Done = 3;
+
+TYPE
+  (** What a reader accepts. Start from `Defaults`: in a new Limits both numbers are 0, and those are refused.
+      `depth`: arrays and objects that are open at the same time.
+      `root`: bytes of the whole value, with the blanks around it. *)
+  Limits* = RECORD depth*, root*: INTEGER END;
+
+  (** One step of the input.
+      `kind`: Map, Key, String and so on.
+      `offset`: where it begins, in bytes from the last Reset. In a stream of many values, add up what `Offset` gives before each Reset.
+      `count`: for a Key and a String, how many bytes of UTF-8 it has in `scratch`, without quotes and escapes. For an Integer and a
+      Float, how many characters, exactly as they were written. Otherwise 0. The bytes are there until the next call.
+      `depth`: how many arrays and objects are open around it, 0 for the whole value.
+      `boolean`: for a Boolean, which it is.
+      `complete`: this event ends the whole value. Call Next once more to be sure that nothing follows. Or Reset, if another value
+      follows, as in a file with one value on each line; Empty is the end then. *)
+  Event* = RECORD
+    kind*, offset*, count*, depth*: INTEGER;
+    boolean*, complete*: BOOLEAN
+  END;
+
+  (** Where a reader is in a stream. It is not ready until a Reset. It keeps no reference to your arrays. *)
+  Reader* = RECORD
+    limits: Limits;
+    state: INTEGER;
+    deep: BOOLEAN;               (* After ResetWithStack: read with NextWithStack. *)
+    offset, errorAt: INTEGER;
+    mark: INTEGER;               (* So many bytes of a byte order mark came first. *)
+    next, depth: INTEGER;        (* AtValue and so on, and how many are open. *)
+    mode: INTEGER;               (* InText and so on. *)
+    first, used: INTEGER;        (* Where this event began, and its bytes in scratch. *)
+    key: BOOLEAN;                (* The string is a key. *)
+    part: INTEGER;               (* Of a number. *)
+    word, letter: INTEGER;       (* Which of true, false and null, and how many letters came. *)
+    digits, code, high: INTEGER; (* Of \u, and the first half of a pair, or 0. *)
+    more, low, highest: INTEGER; (* Bytes that a character still needs, and between what the next one is. *)
+    stack: ARRAY MaxDepth DIV 8 OF BYTE   (* LIMITS.md#depth-without-a-heap *)
+  END;
+
+  (** Where a writer is in its value. A new Writer is ready to use. It keeps no reference to your arrays. *)
+  Writer* = RECORD
+    next, depth: INTEGER;
+    stack: ARRAY MaxDepth DIV 8 OF BYTE   (* LIMITS.md#depth-without-a-heap *)
+  END;
+
+(* ---- Which of the open ones are objects: one bit each ---- *)
+
+PROCEDURE IsMap(stack: ARRAY OF BYTE; level: INTEGER): BOOLEAN;
+RETURN ODD(ASR(stack[level DIV 8], level MOD 8))
+END IsMap;
+
+PROCEDURE SetMap(VAR stack: ARRAY OF BYTE; level: INTEGER; map: BOOLEAN);
+VAR bit: INTEGER;
+BEGIN
+  IF IsMap(stack, level) # map THEN
+    bit := LSL(1, level MOD 8); IF ~map THEN bit := -bit END; stack[level DIV 8] := stack[level DIV 8] + bit
+  END
+END SetMap;
+
+(* ---- Beginning ---- *)
+
+(** Limits for input from strangers: 100 arrays and objects inside each other, and 16 MiB. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.depth := 100; limits.root := 16777216   (* LIMITS.md#defaults *)
+END Defaults;
+
+PROCEDURE Start(VAR r: Reader; limits: Limits; deepest: INTEGER; deep: BOOLEAN): BOOLEAN;
+VAR blank: Reader;
+BEGIN
+  r := blank; r.errorAt := -1;
+  IF (limits.depth >= 1) & (limits.depth <= deepest) & (limits.root >= 1) THEN r.limits := limits; r.state := Running; r.deep := deep END
+RETURN r.state = Running
+END Start;
+
+(** Begin a new stream, to be read with `Next`. FALSE if a limit is below 1 or `depth` is over MaxDepth. The reader cannot be used then.
+    There is no highest `root`. *)
+PROCEDURE Reset*(VAR r: Reader; limits: Limits): BOOLEAN;
+RETURN Start(r, limits, MaxDepth, FALSE)
+END Reset;
+
+(** Begin a new stream, to be read with `NextWithStack`: for more depth than MaxDepth. `stack` needs one byte for every 8 arrays and objects
+    that may be open.
+    FALSE if a limit is below 1 or `stack` is too short. The reader cannot be used then. *)
+PROCEDURE ResetWithStack*(VAR r: Reader; stack: ARRAY OF BYTE; limits: Limits): BOOLEAN;
+VAR deepest: INTEGER;
+BEGIN
+  deepest := 7FFFFFFFFFFFFFFFH; IF LEN(stack) <= deepest DIV 8 THEN deepest := LEN(stack) * 8 END   (* LIMITS.md#fixed-by-the-standard *)
+RETURN Start(r, limits, deepest, TRUE)
+END ResetWithStack;
+
+(** Where the reader failed, in bytes from the last Reset, or -1. *)
+PROCEDURE ErrorAt*(r: Reader): INTEGER;
+RETURN r.errorAt
+END ErrorAt;
+
+(** How many bytes were read since the last Reset. In a stream of many values, with a Reset after each, add this to a sum of yours before
+    each Reset: the sum and `offset` of an event are its place in the whole stream, and the sum and `ErrorAt` that of a mistake. *)
+PROCEDURE Offset*(r: Reader): INTEGER;
+RETURN r.offset
+END Offset;
+
+(** How many arrays and objects are open after the last event. *)
+PROCEDURE Depth*(r: Reader): INTEGER;
+RETURN r.depth
+END Depth;
+END JSON.

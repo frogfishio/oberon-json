@@ -1,0 +1,500 @@
+MODULE JSON.Document;
+(* Writing: values of a document as text, and a Builder.
+   A Builder writes the text of its document call by call. Whether the calls fit
+   together is known at each call, so the first mistake is kept with its number.
+   Finish reads the text: what it finds there, a key that is there twice, is what
+   a user did. *)
+IMPORT Digits := Text.Format, Real := Text.Real;
+
+CONST
+  Levels = 4096; Half = 2048;                (* Open arrays and objects in the record, and how many go to older at once. *)   (* LIMITS.md#levels-of-a-builder *)
+  Word = 64;                                 (* In a SET. *)   (* LIMITS.md#fixed-by-the-standard *)
+  (* What may come next. *)
+  AtRoot = 0; AtEnd = 1; AtItem = 2; AtKey = 3; AtValue = 4;
+
+TYPE
+  (* Bytes that are written one by one. *)
+  Out = RECORD
+    done: BYTES; block: ARRAY 512 OF BYTE; used: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+    html: BOOLEAN                            (* Escape what a page could take for its own. *)
+  END;
+
+  (** What builds a document, call by call. A new Builder is ready to use, and nothing has to be closed. It is a plain value: a copy goes
+      on by itself.
+
+      In an object use `PutInt`, `PutText` and so on for a key and its value, or `AddKey` and then one value. In an array use `AddInt`,
+      `AddText` and so on. `BeginMap` and `EndMap` stand around an object, `BeginArray` and `EndArray` around an array.
+
+      These calls give no status. The Builder keeps the first mistake and ignores every call after it. `Finish` names it, with the
+      number of the call. There is no limit on size or depth but the memory. As with every STRING, the program stops if there is none. *)
+  Builder* = RECORD
+    out: Out;
+    next: INTEGER;                           (* What may come next. *)
+    comma: BOOLEAN;                          (* And it needs a comma. *)
+    level, below: INTEGER;                   (* So many are open, and so many of them are in older. *)
+    maps: ARRAY Levels DIV Word OF SET;      (* Which of the others are objects. *)
+    older: BYTES;                            (* The same, one bit each. What is after below is of no use any more. *)
+    calls: INTEGER;
+    failed, reason, call: INTEGER            (* The first mistake. *)
+  END;
+
+  PrintJob = RECORD (Job) v: Value; spaces: INTEGER; out: Out END;
+  TextJob = RECORD (Job) out: Out; data: BYTES END;
+
+(* ---- The bytes ---- *)
+
+PROCEDURE Flush(VAR o: Out);
+BEGIN IF o.used > 0 THEN o.done := Take(o.done) + Frozen(o.block, o.used); o.used := 0 END
+END Flush;
+
+PROCEDURE Emit(VAR o: Out; b: INTEGER);
+BEGIN IF o.used = LEN(o.block) THEN Flush(o) END; o.block[o.used] := b; INC(o.used)
+END Emit;
+
+PROCEDURE EmitBytes(VAR o: Out; data: BYTES);
+CONST Short = 64;   (* LIMITS.md#blocks-for-copying *)
+VAR i, count: INTEGER;
+BEGIN
+  count := LEN(data);
+  IF count <= Short THEN FOR i := 0 TO count - 1 DO Emit(o, data[i]) END ELSE Flush(o); o.done := Take(o.done) + data END
+END EmitBytes;
+
+PROCEDURE EmitPart(VAR o: Out; text: ARRAY OF BYTE; from, count: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := from TO from + count - 1 DO Emit(o, text[i]) END
+END EmitPart;
+
+PROCEDURE EmitCode(VAR o: Out; code: INTEGER);
+VAR shift, digit: INTEGER;
+BEGIN
+  Emit(o, ORD("\\")); Emit(o, ORD("u"));
+  FOR shift := 12 TO 0 BY -4 DO digit := ASR(code, shift) MOD 16; IF digit > 9 THEN INC(digit, 39) END; Emit(o, 48 + digit) END   (* LIMITS.md#fixed-by-the-standard *)
+END EmitCode;
+
+(* Some UTF-8 as a string, with its quotes. *)
+PROCEDURE EmitString(VAR o: Out; text: ARRAY OF BYTE; from, count: INTEGER);
+VAR i, b, end: INTEGER;
+BEGIN
+  Emit(o, 34); i := from; end := from + count;
+  WHILE i < end DO
+    b := text[i]; INC(i);
+    IF (b >= 32) & (b # 34) & (b # 92) & ~o.html THEN Emit(o, b)
+    ELSIF (b = 34) OR (b = 92) THEN Emit(o, 92); Emit(o, b)
+    ELSIF b < 32 THEN
+      CASE b OF 8: b := ORD("b") | 9: b := ORD("t") | 10: b := ORD("n") | 12: b := ORD("f") | 13: b := ORD("r") ELSE EmitCode(o, b); b := 0 END;
+      IF b > 0 THEN Emit(o, 92); Emit(o, b) END
+    ELSIF (b = ORD("<")) OR (b = ORD(">")) OR (b = ORD("&")) THEN EmitCode(o, b)
+    ELSIF (b = 0E2H) & (text[i] = 80H) & ((text[i + 1] = 0A8H) OR (text[i + 1] = 0A9H)) THEN EmitCode(o, 2028H + text[i + 1] - 0A8H); INC(i, 2)
+    ELSE Emit(o, b) END
+  END;
+  Emit(o, 34)
+END EmitString;
+
+PROCEDURE EmitWord(VAR o: Out; kind: INTEGER; truth: BOOLEAN);
+VAR s: STRING; i: INTEGER;
+BEGIN
+  s := "null"; IF kind = Boolean THEN IF truth THEN s := "true" ELSE s := "false" END END;
+  FOR i := 0 TO LEN(s) - 1 DO Emit(o, ORD(s[i])) END
+END EmitWord;
+
+(* All that was written so far. *)
+PROCEDURE Written(o: Out): BYTES;
+VAR s: BYTES;
+BEGIN s := o.done; IF o.used > 0 THEN s := s + Frozen(o.block, o.used) END
+RETURN s
+END Written;
+
+(* ---- Values of a document ---- *)
+
+(* All nodes, in the order of the text. *)
+PROCEDURE PrintNodes(VAR out: Out; nodes, text: ARRAY OF BYTE; width, top, spaces: INTEGER);
+VAR at, around, level, kind, first, count: INTEGER; down, done: BOOLEAN;
+
+  PROCEDURE NewLine;
+  VAR i: INTEGER;
+  BEGIN IF spaces > 0 THEN Emit(out, 10); FOR i := 1 TO level * spaces DO Emit(out, 32) END END
+  END NewLine;
+
+BEGIN
+  at := top; around := -1; level := 0; down := TRUE; done := FALSE;
+  WHILE ~done DO
+    kind := KindOf(nodes, width, at);
+    IF down THEN
+      IF at # top THEN
+        NewLine;
+        IF KindOf(nodes, width, around) = Map THEN
+          EmitString(out, text, FieldOf(nodes, width, at, KeyAt), FieldOf(nodes, width, at, KeySize)); Emit(out, ORD(":"));
+          IF spaces > 0 THEN Emit(out, 32) END
+        END
+      END;
+      first := FieldOf(nodes, width, at, FirstAt); count := FieldOf(nodes, width, at, CountAt); down := FALSE;
+      IF kind = String THEN EmitString(out, text, first, count)
+      ELSIF (kind = Integer) OR (kind = Float) THEN EmitPart(out, text, first, count)
+      ELSIF ~IsContainer(kind) THEN EmitWord(out, kind, count = 1)
+      ELSE
+        IF kind = Map THEN Emit(out, ORD("{")) ELSE Emit(out, ORD("[")) END;
+        IF count > 0 THEN around := at; at := first; INC(level); down := TRUE
+        ELSIF kind = Map THEN Emit(out, ORD("}")) ELSE Emit(out, ORD("]")) END
+      END
+    ELSIF at = top THEN done := TRUE
+    ELSIF at + 1 < FieldOf(nodes, width, around, FirstAt) + FieldOf(nodes, width, around, CountAt) THEN Emit(out, ORD(",")); INC(at); down := TRUE
+    ELSE
+      at := around; around := FieldOf(nodes, width, at, ParentAt); DEC(level); NewLine;
+      IF KindOf(nodes, width, at) = Map THEN Emit(out, ORD("}")) ELSE Emit(out, ORD("]")) END
+    END
+  END
+END PrintNodes;
+
+PROCEDURE PrintWork(VAR job: Job; VAR text, stage: ARRAY OF BYTE; VAR items: ARRAY OF Item; VAR a, b: ARRAY OF BYTE);
+BEGIN
+  a := job(PrintJob).v.nodes; b := job(PrintJob).v.text;
+  PrintNodes(job(PrintJob).out, a, b, job(PrintJob).v.width, job(PrintJob).v.at, job(PrintJob).spaces); job.done := TRUE
+END PrintWork;
+
+PROCEDURE Print(v: Value; spaces: INTEGER; html: BOOLEAN): BYTES;
+VAR job: PrintJob; result: BYTES;
+BEGIN
+  IF v.kind # None THEN
+    job.v := v; ASSERT(Own(job.v, v.width)); job.spaces := spaces; job.out.html := html;
+    WithText(LEN(job.v.nodes) + LEN(job.v.text) + 2, job, PrintWork); ASSERT(job.done); result := Written(job.out)
+  END
+RETURN result
+END Print;
+
+(** The same as `FormatIndented`, as the bytes of the UTF-8 text. Without memory for them the program stops too. *)
+PROCEDURE FormatBytes*(v: Value; spaces: INTEGER): BYTES;
+RETURN Print(v, spaces, FALSE)
+END FormatBytes;
+
+(** A value as JSON with every value on a line of its own, indented by `spaces` for each level. With 0 spaces it is the same as `Format`.
+    The order is that of the text or of your calls, and numbers are as they were written, so the same document always gives the same text.
+    Empty for a Value that nothing was read into. Without memory for the text the program stops, as with every STRING. *)
+PROCEDURE FormatIndented*(v: Value; spaces: INTEGER): STRING;
+VAR data: BYTES;
+BEGIN data := FormatBytes(v, spaces)
+RETURN Decoded(data, 0, LEN(data))
+END FormatIndented;
+
+(** A value as JSON on one line without blanks. Only what must be escaped is: quotes, backslashes and control characters.
+    To put it into a page of HTML take `FormatForHTML`. As with every STRING, the program stops if there is no memory for it: no status can
+    say that. *)
+PROCEDURE Format*(v: Value): STRING;
+RETURN FormatIndented(v, 0)
+END Format;
+
+(** The same as `Format`, for a page of HTML: only inside a script element with type="application/json", and read there with JSON.parse.
+
+    <, >, & and the two line ends U+2028 and U+2029 are escaped, so that no string can end the element or begin a comment in it. Every
+    reader of JSON gets the same values from it.
+    **Never put it into an attribute**: quotes come out as they are, and the first one would end it. **Never put it into JavaScript as an
+    expression**: a key "__proto__" would set the prototype of the object there, and JSON.parse makes a plain key of it. *)
+PROCEDURE FormatForHTML*(v: Value): STRING;
+VAR data: BYTES;
+BEGIN data := Print(v, 0, TRUE)
+RETURN Decoded(data, 0, LEN(data))
+END FormatForHTML;
+
+(* ---- What is open ---- *)
+
+PROCEDURE PutWord(VAR a: ARRAY OF BYTE; at, x: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO 7 DO a[at + i] := x MOD 256; x := x DIV 256 END   (* LIMITS.md#fixed-by-the-standard *)
+END PutWord;
+
+PROCEDURE Enclose(VAR b: Builder; map: BOOLEAN);
+VAR i: INTEGER; part: ARRAY Half DIV 8 OF BYTE;   (* LIMITS.md#levels-of-a-builder *)
+BEGIN
+  IF b.level - b.below = Levels THEN
+    FOR i := 0 TO Half DIV Word - 1 DO PutWord(part, 8 * i, ORD(b.maps[i])); b.maps[i] := b.maps[Half DIV Word + i] END;   (* LIMITS.md#levels-of-a-builder *)
+    b.older := Slice(b.older, 0, b.below DIV 8) + BYTES(part); INC(b.below, Half)
+  END;
+  i := b.level - b.below;
+  IF map THEN INCL(b.maps[i DIV Word], i MOD Word) ELSE EXCL(b.maps[i DIV Word], i MOD Word) END;
+  INC(b.level)
+END Enclose;
+
+PROCEDURE IsInMap(b: Builder): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := b.level - b.below - 1
+RETURN (i >= 0) & (i MOD Word IN b.maps[i DIV Word])
+END IsInMap;
+
+PROCEDURE Shut(VAR b: Builder);
+VAR i, k, x: INTEGER;
+BEGIN
+  DEC(b.level);
+  IF (b.level = b.below) & (b.below > 0) THEN
+    DEC(b.below, Half);
+    FOR i := 0 TO Half DIV Word - 1 DO
+      x := 0; FOR k := 7 TO 0 BY -1 DO x := LSL(x, 8) + b.older[b.below DIV 8 + 8 * i + k] END; b.maps[i] := BITS(x)
+    END
+  END
+END Shut;
+
+(* ---- Whether the calls fit together ---- *)
+
+PROCEDURE Mistake(VAR b: Builder; code, reason: INTEGER);
+BEGIN IF b.failed = Ok THEN b.failed := code; b.reason := reason; b.call := b.calls END
+END Mistake;
+
+(* A value may come here. The comma before it is written. *)
+PROCEDURE Fits(VAR b: Builder): BOOLEAN;
+BEGIN
+  IF b.next = AtKey THEN Mistake(b, InvalidState, WantsKey) ELSIF b.next = AtEnd THEN Mistake(b, InvalidState, IsWhole) END;
+  IF (b.failed = Ok) & (b.next = AtItem) & b.comma THEN Emit(b.out, ORD(",")) END
+RETURN b.failed = Ok
+END Fits;
+
+(* One more value is complete. *)
+PROCEDURE Ended(VAR b: Builder);
+BEGIN b.comma := TRUE; IF b.next = AtRoot THEN b.next := AtEnd ELSIF b.next = AtValue THEN b.next := AtKey END
+END Ended;
+
+PROCEDURE Begin1(VAR b: Builder; map: BOOLEAN);
+BEGIN
+  INC(b.calls);
+  IF Fits(b) THEN Enclose(b, map); b.comma := FALSE; IF map THEN Emit(b.out, ORD("{")); b.next := AtKey ELSE Emit(b.out, ORD("[")); b.next := AtItem END END
+END Begin1;
+
+PROCEDURE End1(VAR b: Builder; map: BOOLEAN);
+BEGIN
+  INC(b.calls);
+  IF (b.level = 0) OR (IsInMap(b) # map) THEN IF map THEN Mistake(b, InvalidState, NoOpenMap) ELSE Mistake(b, InvalidState, NoOpenArray) END
+  ELSIF b.next = AtValue THEN Mistake(b, InvalidState, KeyAlone) END;
+  IF b.failed = Ok THEN
+    IF map THEN Emit(b.out, ORD("}")) ELSE Emit(b.out, ORD("]")) END; Shut(b); b.comma := TRUE;
+    IF b.level = 0 THEN b.next := AtEnd ELSIF IsInMap(b) THEN b.next := AtKey ELSE b.next := AtItem END
+  END
+END End1;
+
+(* ---- Values, without counting the call ---- *)
+
+(* A long text goes through larger arrays. *)
+PROCEDURE TextWork(VAR job: Job; VAR text, stage: ARRAY OF BYTE; VAR items: ARRAY OF Item; VAR a, b: ARRAY OF BYTE);
+BEGIN a := job(TextJob).data; EmitString(job(TextJob).out, a, 0, LEN(job(TextJob).data)); job.done := TRUE
+END TextWork;
+
+PROCEDURE Text1(VAR b: Builder; x: STRING);
+VAR job: TextJob; block: ARRAY 128 OF BYTE; blank: Out;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  job.data := Encoded(x);
+  IF LEN(job.data) <= LEN(block) THEN block := job.data; EmitString(b.out, block, 0, LEN(job.data))
+  ELSE                                       (* out goes along and comes back, so that its bytes have one holder *)
+    job.out := b.out; b.out := blank; WithText(LEN(job.data), job, TextWork); b.out := job.out; IF ~job.done THEN Mistake(b, NoSpace, NoReason) END
+  END
+END Text1;
+
+PROCEDURE Key1(VAR b: Builder; key: STRING);
+BEGIN
+  INC(b.calls);
+  IF b.next = AtKey THEN
+    IF b.failed = Ok THEN IF b.comma THEN Emit(b.out, ORD(",")) END; Text1(b, key); Emit(b.out, ORD(":")); b.next := AtValue END
+  ELSIF b.next = AtValue THEN Mistake(b, InvalidState, KeyAlone)
+  ELSIF b.next = AtEnd THEN Mistake(b, InvalidState, IsWhole)
+  ELSE Mistake(b, InvalidState, NoMap) END
+END Key1;
+
+PROCEDURE PutWord1(VAR b: Builder; kind: INTEGER; x: BOOLEAN);
+BEGIN IF Fits(b) THEN EmitWord(b.out, kind, x); Ended(b) END
+END PutWord1;
+
+PROCEDURE PutInt1(VAR b: Builder; x: INTEGER);
+VAR digits: ARRAY Digits.IntegerMaxBytes OF BYTE;
+BEGIN IF Fits(b) THEN EmitPart(b.out, digits, 0, Digits.IntegerBaseBytes(digits, x, 10)); Ended(b) END
+END PutInt1;
+
+PROCEDURE PutReal1(VAR b: Builder; x: REAL);
+VAR digits: ARRAY Real.MaxBytes OF BYTE; count: INTEGER;
+BEGIN
+  count := Real.FormatBytes(digits, x);
+  IF (count < 0) & (b.next # AtKey) & (b.next # AtEnd) THEN Mistake(b, InvalidValue, NoReason) END;
+  IF Fits(b) THEN EmitPart(b.out, digits, 0, count); Ended(b) END
+END PutReal1;
+
+(* Whether digits are a number of JSON, and which kind. *)
+PROCEDURE IsNumber(digits: STRING; VAR kind: INTEGER): BOOLEAN;
+VAR at, from: INTEGER; ok: BOOLEAN;
+
+  PROCEDURE Skip;
+  BEGIN from := at; WHILE IsDigit(CharAt(digits, at)) DO INC(at) END
+  END Skip;
+
+BEGIN
+  at := ORD(CharAt(digits, 0) = ORD("-")); kind := Integer; Skip; ok := (at > from) & ((digits[from] # "0") OR (at = from + 1));
+  IF ok & (CharAt(digits, at) = ORD(".")) THEN INC(at); Skip; ok := at > from; kind := Float END;
+  IF ok & ((CharAt(digits, at) = ORD("e")) OR (CharAt(digits, at) = ORD("E"))) THEN
+    INC(at); IF (CharAt(digits, at) = ORD("+")) OR (CharAt(digits, at) = ORD("-")) THEN INC(at) END;
+    Skip; ok := at > from; kind := Float
+  END
+RETURN ok & (at = LEN(digits))
+END IsNumber;
+
+PROCEDURE PutNumber1(VAR b: Builder; digits: STRING);
+VAR kind: INTEGER;
+BEGIN
+  IF (b.next # AtKey) & (b.next # AtEnd) & ~IsNumber(digits, kind) THEN Mistake(b, Syntax, NoNumber) END;
+  IF Fits(b) THEN EmitBytes(b.out, Encoded(digits)); Ended(b) END
+END PutNumber1;
+
+PROCEDURE PutText1(VAR b: Builder; x: STRING);
+BEGIN IF Fits(b) THEN Text1(b, x); Ended(b) END
+END PutText1;
+
+PROCEDURE PutValue1(VAR b: Builder; v: Value);
+BEGIN
+  IF v.kind = None THEN Mistake(b, InvalidState, IsNone) END;
+  IF Fits(b) THEN EmitBytes(b.out, Print(v, 0, FALSE)); Ended(b) END
+END PutValue1;
+
+(* ---- The calls ---- *)
+
+(** Forget everything and start again. A new Builder does not need it. *)
+PROCEDURE Reset*(VAR b: Builder);
+VAR blank: Builder;
+BEGIN b := blank
+END Reset;
+
+(** Begin an array. What you add until `EndArray` goes into it. *)
+PROCEDURE BeginArray*(VAR b: Builder);
+BEGIN Begin1(b, FALSE)
+END BeginArray;
+
+(** End the array that began last. *)
+PROCEDURE EndArray*(VAR b: Builder);
+BEGIN End1(b, FALSE)
+END EndArray;
+
+(** Begin an object. Until `EndMap`, each value needs a key before it. They are written in the order of your calls. A key that is there
+    twice is found by `Finish`. *)
+PROCEDURE BeginMap*(VAR b: Builder);
+BEGIN Begin1(b, TRUE)
+END BeginMap;
+
+(** End the object that began last. *)
+PROCEDURE EndMap*(VAR b: Builder);
+BEGIN End1(b, TRUE)
+END EndMap;
+
+(** A key in an object. The next value belongs to it, for example an array. Two keys without a value between them are a mistake, and so is
+    a value in an object without a key. *)
+PROCEDURE AddKey*(VAR b: Builder; key: STRING);
+BEGIN Key1(b, key)
+END AddKey;
+
+(** An integer, in an array, after a key, or as the whole document. *)
+PROCEDURE AddInt*(VAR b: Builder; x: INTEGER);
+BEGIN INC(b.calls); PutInt1(b, x)
+END AddInt;
+
+(** The shortest number that reads back as the same REAL. It always has a point or an exponent: 1.0. InvalidValue for NaN and infinity,
+    which JSON does not have. *)
+PROCEDURE AddReal*(VAR b: Builder; x: REAL);
+BEGIN INC(b.calls); PutReal1(b, x)
+END AddReal;
+
+(** A number exactly as it is written in `digits`: "1.10", or an integer of any size. Syntax if that is not a number of JSON. *)
+PROCEDURE AddNumber*(VAR b: Builder; digits: STRING);
+BEGIN INC(b.calls); PutNumber1(b, digits)
+END AddNumber;
+
+(** True or false. *)
+PROCEDURE AddBool*(VAR b: Builder; x: BOOLEAN);
+BEGIN INC(b.calls); PutWord1(b, Boolean, x)
+END AddBool;
+
+(** A string. In an object, a key is `AddKey`. *)
+PROCEDURE AddText*(VAR b: Builder; x: STRING);
+BEGIN INC(b.calls); PutText1(b, x)
+END AddText;
+
+(** Null. *)
+PROCEDURE AddNull*(VAR b: Builder);
+BEGIN INC(b.calls); PutWord1(b, Null, FALSE)
+END AddNull;
+
+(** A value of a document, with all that is in it. InvalidState for a Value that nothing was read into. *)
+PROCEDURE AddValue*(VAR b: Builder; v: Value);
+BEGIN INC(b.calls); PutValue1(b, v)
+END AddValue;
+
+(** A key and an integer: one call for AddKey and AddInt. *)
+PROCEDURE PutInt*(VAR b: Builder; key: STRING; x: INTEGER);
+BEGIN Key1(b, key); PutInt1(b, x)
+END PutInt;
+
+(** A key and a float, as `AddReal` writes it. *)
+PROCEDURE PutReal*(VAR b: Builder; key: STRING; x: REAL);
+BEGIN Key1(b, key); PutReal1(b, x)
+END PutReal;
+
+(** A key and a number exactly as it is written in `digits`. *)
+PROCEDURE PutNumber*(VAR b: Builder; key, digits: STRING);
+BEGIN Key1(b, key); PutNumber1(b, digits)
+END PutNumber;
+
+(** A key and true or false. *)
+PROCEDURE PutBool*(VAR b: Builder; key: STRING; x: BOOLEAN);
+BEGIN Key1(b, key); PutWord1(b, Boolean, x)
+END PutBool;
+
+(** A key and a string. *)
+PROCEDURE PutText*(VAR b: Builder; key, x: STRING);
+BEGIN Key1(b, key); PutText1(b, x)
+END PutText;
+
+(** A key and null. *)
+PROCEDURE PutNull*(VAR b: Builder; key: STRING);
+BEGIN Key1(b, key); PutWord1(b, Null, FALSE)
+END PutNull;
+
+(** A key and a value of a document, with all that is in it. *)
+PROCEDURE PutValue*(VAR b: Builder; key: STRING; v: Value);
+BEGIN Key1(b, key); PutValue1(b, v)
+END PutValue;
+
+(* ---- The end ---- *)
+
+(* Read what was built, with limits that it cannot reach. *)
+PROCEDURE Reread(source: BYTES; VAR doc: Value; VAR err: Error);
+VAR limits: Limits;
+BEGIN
+  limits.bytes := LEN(source) + 1; limits.depth := limits.bytes; limits.entries := limits.bytes; limits.duplicates := FALSE;
+  Read(source, limits, TRUE, doc, err); err.offset := -1; err.line := 0; err.column := 0; err.cut := FALSE
+END Reread;
+
+(* The text, and the document that it is. *)
+PROCEDURE Complete(VAR b: Builder; VAR source: BYTES; VAR doc: Value; VAR err: Error);
+VAR e: Error; none: Value;
+BEGIN
+  INC(b.calls); source := Written(b.out);
+  IF b.next = AtRoot THEN Mistake(b, InvalidState, IsEmpty) ELSIF b.next = AtValue THEN Mistake(b, InvalidState, KeyAlone)
+  ELSIF b.next # AtEnd THEN Mistake(b, InvalidState, StillOpen) END;
+  IF b.failed = Ok THEN Reread(source, doc, err)
+  ELSE
+    Refuse(err, b.failed, b.reason); err.call := b.call;
+    IF LEN(source) > 0 THEN                  (* it ends where the mistake is, so the reader says where that is *)
+      Reread(source, none, e); IF e.code = Duplicate THEN err := e ELSE err.path := e.path END
+    END
+  END;
+  Reset(b)
+END Complete;
+
+(** The document as text on one line, as `Format` writes it, in the order of your calls. The Builder is empty afterwards, also after a
+    failure.
+
+    InvalidState, InvalidValue or Syntax for the first mistake: err.call is the number of the call, counted from 1, with this Finish as the
+    last one, and err.path the array or object where it was. Duplicate for a key that is there twice: err.key is its path.
+    `text` changes only on Ok. `err` is always set. *)
+PROCEDURE Finish*(VAR b: Builder; VAR text: STRING; VAR err: Error): INTEGER;
+VAR source: BYTES; doc: Value;
+BEGIN Complete(b, source, doc, err); IF err.code = Ok THEN text := Decoded(source, 0, LEN(source)) END
+RETURN err.code
+END Finish;
+
+(** The same as a Value, to read, to change, or for `SaveFile`. `Line` and `Column` of everything in it are 0. `doc` changes only on Ok. *)
+PROCEDURE FinishValue*(VAR b: Builder; VAR doc: Value; VAR err: Error): INTEGER;
+VAR source: BYTES;
+BEGIN Complete(b, source, doc, err)
+RETURN err.code
+END FinishValue;
+END JSON.Document.
