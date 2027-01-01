@@ -3,11 +3,12 @@ name = "@oberon/json"
 version = "0.1.0"
 dialect = "oberon/07z"
 encoding = "source/utf8"
-description = "Bounded incremental UTF-8 JSON reader and writer."
+description = "Read and write JSON in pieces of any size without allocating: an event reader that keeps numbers exact and a token writer that writes whole tokens or nothing."
+keywords = ["oberon", "oberon-07z", "json", "parser", "streaming", "utf-8"]
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-files = ["src/**", "README.md", "LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "LICENSE"]
 
 [dependencies]
 "@oberon/stdlib" = "=1.0.0"

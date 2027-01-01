@@ -1,17 +1,33 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Write one JSON value (RFC 8259) a token at a time, without allocating.
+    Each call checks that its token may come next and builds all of it in the
+    caller's stage, or changes nothing. Pull then copies the stage to output
+    in pieces as small as the output allows. *)
 MODULE JSON.Writer;
 IMPORT Bytes, UTF8 := Text.UTF8;
 
 CONST
+  (* What the calls return. *)
   Ok* = 0; WouldBlock* = 1; InvalidState* = 2; InvalidRange* = 3;
   NoSpace* = 4; Syntax* = 5; TooDeep* = 6; TooLarge* = 7; Busy* = 8; Incomplete* = 9;
+  (* The deepest nesting Init accepts: the frames a Writer holds itself.
+     InitWithStack takes any depth. LIMITS.md#inline-depth *)
   MaxDepth* = 64;
   ObjFirst = 1; ObjValue = 2; ObjAfter = 3; ArrFirst = 4; ArrAfter = 5;
 
-TYPE Writer* = RECORD
+TYPE
+  (** One value being written. Init or InitWithStack starts it. *)
+  Writer* = RECORD
   active, external: BOOLEAN; maxDepth, tokenLimit, depth, root, pending, cursor: INTEGER;
   phase: ARRAY MaxDepth OF INTEGER
 END;
 
+(** Start writing a new value with the writer's own frames: at most depth
+    open containers (0 to MaxDepth), and keys, strings and numbers of at most
+    tokenBytes bytes before escaping. Use the calls without WithStack. FALSE,
+    and the writer unchanged, when an argument is out of range.
+    LIMITS.md#inline-depth *)
 PROCEDURE Init*(VAR w: Writer; depth, tokenBytes: INTEGER): BOOLEAN;
 VAR fresh: Writer; ok: BOOLEAN;
 BEGIN
@@ -19,6 +35,11 @@ BEGIN
   IF ok THEN w := fresh; w.active := TRUE; w.maxDepth := depth; w.tokenLimit := tokenBytes END
 RETURN ok END Init;
 
+(** Start writing a new value whose open containers are kept in stack, one
+    entry each, so depth may be anything from 0 to LEN(stack). Use the
+    WithStack calls, passing the same stack, whose contents must stay as the
+    writer left them until the value is written. FALSE, and the writer
+    unchanged, when an argument is out of range. *)
 PROCEDURE InitWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; depth, tokenBytes: INTEGER): BOOLEAN;
 VAR fresh: Writer; ok: BOOLEAN;
 BEGIN
@@ -183,6 +204,7 @@ BEGIN
   IF status = Ok THEN
     IF ~CanValue(w, stack) THEN status := InvalidState
     ELSE
+      (* The bytes of true and null, or of false. LIMITS.md#literals *)
       size := 4; IF which = 2 THEN size := 5 END;
       prefix := Prefix(w, stack);
       IF (prefix > LEN(stage)) OR (size > LEN(stage)-prefix) THEN status := NoSpace
@@ -212,6 +234,7 @@ BEGIN
   ELSE status := Ok END
 RETURN status END StackStatus;
 
+(** Stage { to open an object where a value may come. *)
 PROCEDURE BeginObject*(VAR w: Writer; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -219,6 +242,7 @@ BEGIN
   IF status = Ok THEN status := Simple(w, w.phase, stage, 123, 1) END
 RETURN status END BeginObject;
 
+(** BeginObject, for a writer started by InitWithStack, with its stack. *)
 PROCEDURE BeginObjectWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -226,6 +250,7 @@ BEGIN
   IF status = Ok THEN status := Simple(w, stack, stage, 123, 1) END
 RETURN status END BeginObjectWithStack;
 
+(** Stage [ to open an array where a value may come. *)
 PROCEDURE BeginArray*(VAR w: Writer; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -233,6 +258,7 @@ BEGIN
   IF status = Ok THEN status := Simple(w, w.phase, stage, 91, 2) END
 RETURN status END BeginArray;
 
+(** BeginArray, for a writer started by InitWithStack, with its stack. *)
 PROCEDURE BeginArrayWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -240,6 +266,7 @@ BEGIN
   IF status = Ok THEN status := Simple(w, stack, stage, 91, 2) END
 RETURN status END BeginArrayWithStack;
 
+(** Stage } to close the innermost object, which must not be waiting for a value. *)
 PROCEDURE EndObject*(VAR w: Writer; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -247,6 +274,7 @@ BEGIN
   IF status = Ok THEN status := Simple(w, w.phase, stage, 125, 3) END
 RETURN status END EndObject;
 
+(** EndObject, for a writer started by InitWithStack, with its stack. *)
 PROCEDURE EndObjectWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -254,6 +282,7 @@ BEGIN
   IF status = Ok THEN status := Simple(w, stack, stage, 125, 3) END
 RETURN status END EndObjectWithStack;
 
+(** Stage ] to close the innermost array. *)
 PROCEDURE EndArray*(VAR w: Writer; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -261,6 +290,7 @@ BEGIN
   IF status = Ok THEN status := Simple(w, w.phase, stage, 93, 4) END
 RETURN status END EndArray;
 
+(** EndArray, for a writer started by InitWithStack, with its stack. *)
 PROCEDURE EndArrayWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -268,6 +298,8 @@ BEGIN
   IF status = Ok THEN status := Simple(w, stack, stage, 93, 4) END
 RETURN status END EndArrayWithStack;
 
+(** Stage the key data[start, start+count), quoted, escaped and followed by
+    a colon, where an object expects a key. It must be UTF-8. *)
 PROCEDURE Key*(VAR w: Writer; data: ARRAY OF BYTE;
                         start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
@@ -276,6 +308,7 @@ BEGIN
   IF status = Ok THEN status := StringToken(w, w.phase, data, start, count, stage, TRUE) END
 RETURN status END Key;
 
+(** Key, for a writer started by InitWithStack, with its stack. *)
 PROCEDURE KeyWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; data: ARRAY OF BYTE;
                         start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
@@ -284,6 +317,8 @@ BEGIN
   IF status = Ok THEN status := StringToken(w, stack, data, start, count, stage, TRUE) END
 RETURN status END KeyWithStack;
 
+(** Stage the string data[start, start+count), quoted and escaped, where a
+    value may come. It must be UTF-8. *)
 PROCEDURE StringValue*(VAR w: Writer; data: ARRAY OF BYTE;
                         start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
@@ -292,6 +327,7 @@ BEGIN
   IF status = Ok THEN status := StringToken(w, w.phase, data, start, count, stage, FALSE) END
 RETURN status END StringValue;
 
+(** StringValue, for a writer started by InitWithStack, with its stack. *)
 PROCEDURE StringValueWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; data: ARRAY OF BYTE;
                         start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
@@ -300,6 +336,8 @@ BEGIN
   IF status = Ok THEN status := StringToken(w, stack, data, start, count, stage, FALSE) END
 RETURN status END StringValueWithStack;
 
+(** Stage the number data[start, start+count) as it is, where a value may
+    come. It must be a number as JSON writes one. *)
 PROCEDURE Number*(VAR w: Writer; data: ARRAY OF BYTE;
                         start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
@@ -308,6 +346,7 @@ BEGIN
   IF status = Ok THEN status := NumberCore(w, w.phase, data, start, count, stage) END
 RETURN status END Number;
 
+(** Number, for a writer started by InitWithStack, with its stack. *)
 PROCEDURE NumberWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; data: ARRAY OF BYTE;
                         start, count: INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
@@ -316,6 +355,7 @@ BEGIN
   IF status = Ok THEN status := NumberCore(w, stack, data, start, count, stage) END
 RETURN status END NumberWithStack;
 
+(** Stage true or false where a value may come. *)
 PROCEDURE BooleanValue*(VAR w: Writer; value: BOOLEAN; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -326,6 +366,7 @@ BEGIN
   END
 RETURN status END BooleanValue;
 
+(** BooleanValue, for a writer started by InitWithStack, with its stack. *)
 PROCEDURE BooleanValueWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; value: BOOLEAN; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -336,6 +377,7 @@ BEGIN
   END
 RETURN status END BooleanValueWithStack;
 
+(** Stage null where a value may come. *)
 PROCEDURE NullValue*(VAR w: Writer; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -345,6 +387,7 @@ BEGIN
   END
 RETURN status END NullValue;
 
+(** NullValue, for a writer started by InitWithStack, with its stack. *)
 PROCEDURE NullValueWithStack*(VAR w: Writer; VAR stack: ARRAY OF INTEGER; VAR stage: ARRAY OF BYTE): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -354,6 +397,10 @@ BEGIN
   END
 RETURN status END NullValueWithStack;
 
+(** Copy staged bytes to dst from pos up to, but not including, limit, and
+    move pos past them. Ok when the whole token has been copied, WouldBlock
+    while some remain: call it again with room. stage must be the one the
+    token was staged in, unchanged. *)
 PROCEDURE Pull*(VAR w: Writer; stage: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -367,6 +414,8 @@ BEGIN
   END
 RETURN status END Pull;
 
+(** Ok when one whole value has been written and pulled; Incomplete while a
+    container is open or nothing was written, Busy while bytes remain staged. *)
 PROCEDURE Finish*(w: Writer): INTEGER;
 VAR status: INTEGER;
 BEGIN

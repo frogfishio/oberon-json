@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
-- Add caller-owned nesting stacks for depths beyond the inline 64-level limit.
-- Provide a bounded incremental UTF-8 JSON reader and staged token writer.
-- License first-party package material under MIT.
+- The first version: a streaming event reader that keeps numbers as written,
+  and a writer that builds each token whole or not at all. Both work without
+  allocating, with their own frames for 64 levels or a stack of yours for any
+  depth.

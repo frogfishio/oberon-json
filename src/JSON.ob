@@ -1,11 +1,21 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Read one JSON value (RFC 8259) from input that arrives in pieces of any
+    size, one event at a time, without allocating. Text is checked as UTF-8,
+    escapes are decoded, and a number is handed back as it was written. *)
 MODULE JSON;
 IMPORT UTF8 := Text.UTF8;
 
 CONST
+  (* What Next and Finish return. Ready: one event. NeedInput: every offered
+     byte was used. End: the value is complete. The rest are failures. *)
   Ready* = 0; NeedInput* = 1; End* = 2; InvalidRange* = 3; ShortBuffer* = 4;
   Syntax* = 5; BadUTF8* = 6; TooDeep* = 7; TooLarge* = 8; Truncated* = 9; InvalidState* = 10;
+  (* Event.kind *)
   StartObject* = 1; EndObject* = 2; StartArray* = 3; EndArray* = 4;
   Key* = 5; StringValue* = 6; Number* = 7; BooleanValue* = 8; NullValue* = 9;
+  (* The deepest nesting Reset accepts: the frames a Reader holds itself.
+     ResetWithStack takes any depth. LIMITS.md#inline-depth *)
   MaxDepth* = 64;
   ObjFirst = 1; ObjKey = 2; ObjColon = 3; ObjValue = 4; ObjAfter = 5;
   ArrFirst = 6; ArrValue = 7; ArrAfter = 8;
@@ -13,7 +23,13 @@ CONST
   NumSign = 1; NumZero = 2; NumInt = 3; NumDot = 4; NumFrac = 5; NumExp = 6; NumExpSign = 7; NumExpDigits = 8;
 
 TYPE
+  (** One thing found in the input. kind is one of StartObject to NullValue.
+      offset is the position in the whole input, from 0, of its first byte:
+      the opening quote of a string or key, the bracket of a container.
+      count is how many bytes of scratch hold a key, string or number;
+      boolean is the value of a BooleanValue. *)
   Event* = RECORD kind*, offset*, count*: INTEGER; boolean*: BOOLEAN END;
+  (** One value being read. Reset or ResetWithStack starts it. *)
   Reader* = RECORD
     active, done, external: BOOLEAN;
     maxDepth, tokenLimit, inputLimit, offset, first, used, depth, root: INTEGER;
@@ -23,6 +39,11 @@ TYPE
     failure, at: INTEGER
   END;
 
+(** Start reading a new value with the reader's own frames: at most depth
+    open containers (0 to MaxDepth), keys, strings and numbers of at most
+    tokenBytes decoded bytes, and at most inputBytes bytes of input in all.
+    Use Next and Finish with it. FALSE, and the reader unchanged, when an
+    argument is out of range. LIMITS.md#inline-depth *)
 PROCEDURE Reset*(VAR r: Reader; depth, tokenBytes, inputBytes: INTEGER): BOOLEAN;
 VAR fresh: Reader; ok: BOOLEAN;
 BEGIN
@@ -31,6 +52,11 @@ BEGIN
     r := fresh; r.active := TRUE; r.maxDepth := depth; r.tokenLimit := tokenBytes; r.inputLimit := inputBytes; r.at := -1
   END
 RETURN ok END Reset;
+(** Start reading a new value whose open containers are kept in stack, one
+    entry each, so depth may be anything from 0 to LEN(stack). Use
+    NextWithStack and FinishWithStack with it, passing the same stack, whose
+    contents must stay as the reader left them until the value is read. FALSE,
+    and the reader unchanged, when an argument is out of range. *)
 PROCEDURE ResetWithStack*(VAR r: Reader; VAR stack: ARRAY OF INTEGER; depth, tokenBytes, inputBytes: INTEGER): BOOLEAN;
 VAR fresh: Reader; ok: BOOLEAN;
 BEGIN
@@ -40,6 +66,8 @@ BEGIN
     r.tokenLimit := tokenBytes; r.inputLimit := inputBytes; r.at := -1
   END
 RETURN ok END ResetWithStack;
+(** The position in the input of the byte that showed the failure, or -1
+    while there is none. *)
 PROCEDURE ErrorAt*(r: Reader): INTEGER; RETURN r.at END ErrorAt;
 
 PROCEDURE Fail(VAR r: Reader; status, at: INTEGER);
@@ -282,6 +310,12 @@ BEGIN
     Fail(r, Truncated, r.offset); status := r.failure
   ELSE r.done := TRUE; status := End END
 RETURN status END FinishCore;
+(** Read src from pos up to, but not including, limit, and leave pos at the
+    first byte not used. Ready gives one event, with the bytes of a key,
+    string or number in scratch[0, item.count) until the next call; NeedInput
+    means every byte was used. scratch must hold tokenBytes bytes and keep
+    what it holds between calls, for it may hold the start of a token. For a
+    reader started by Reset. *)
 PROCEDURE Next*(VAR r: Reader; src: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER;
                 VAR scratch: ARRAY OF BYTE; VAR item: Event): INTEGER;
 VAR status: INTEGER;
@@ -290,6 +324,9 @@ BEGIN
   ELSE status := NextCore(r, r.phase, src, pos, limit, scratch, item) END
 RETURN status END Next;
 
+(** Next, for a reader started by ResetWithStack: stack is the one given to
+    it. A stack shorter than the depth asked for returns ShortBuffer and
+    changes nothing. *)
 PROCEDURE NextWithStack*(VAR r: Reader; VAR stack: ARRAY OF INTEGER; src: ARRAY OF BYTE;
                          VAR pos: INTEGER; limit: INTEGER; VAR scratch: ARRAY OF BYTE; VAR item: Event): INTEGER;
 VAR status: INTEGER;
@@ -300,6 +337,9 @@ BEGIN
   ELSE status := NextCore(r, stack, src, pos, limit, scratch, item) END
 RETURN status END NextWithStack;
 
+(** Say that the input has ended. It may first return Ready with a number
+    still open at the end; call it again until it returns End, or Truncated
+    when the value is not complete. For a reader started by Reset. *)
 PROCEDURE Finish*(VAR r: Reader; VAR scratch: ARRAY OF BYTE; VAR item: Event): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -307,6 +347,7 @@ BEGIN
   ELSE status := FinishCore(r, scratch, item) END
 RETURN status END Finish;
 
+(** Finish, for a reader started by ResetWithStack, with the same stack. *)
 PROCEDURE FinishWithStack*(VAR r: Reader; VAR stack: ARRAY OF INTEGER; VAR scratch: ARRAY OF BYTE; VAR item: Event): INTEGER;
 VAR status: INTEGER;
 BEGIN

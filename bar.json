@@ -6,24 +6,30 @@
       "statement": "Reads one value from any chunks as events, with exact offsets, decoded text and the number as it was written.",
       "clients": [
         "self",
-        "residiuum"
+        "residiuum",
+        "stream",
+        "lines"
       ],
       "faults": [
         "number-text",
-        "surrogate"
+        "surrogate",
+        "hex-lower"
       ]
     },
     {
       "id": "REJECT",
       "statement": "Rejects what the standard forbids, names the exact byte, and stays failed.",
       "clients": [
-        "self"
+        "self",
+        "lines"
       ],
       "faults": [
         "array-trailing",
         "utf8-overlong",
         "depth",
-        "reader-cap"
+        "reader-cap",
+        "large-token",
+        "empty-input"
       ]
     },
     {
@@ -31,11 +37,29 @@
       "statement": "Builds each token whole or not at all, so an output that is full can be drained and tried again.",
       "clients": [
         "self",
-        "residiuum"
+        "residiuum",
+        "stream"
       ],
       "faults": [
         "writer-atomic",
         "writer-order",
+        "writer-cap",
+        "writer-busy"
+      ]
+    },
+    {
+      "id": "DEPTH",
+      "statement": "Holds 64 levels of nesting in the reader and writer themselves and any depth in a stack of the caller's, refuses one level more than asked for, and refuses a stack too short for the depth without changing anything, so the call can be made again with the right one.",
+      "clients": [
+        "self",
+        "stream"
+      ],
+      "faults": [
+        "inline-reset",
+        "writer-inline",
+        "short-stack",
+        "writer-short-stack",
+        "reader-cap",
         "writer-cap"
       ]
     }
@@ -52,12 +76,30 @@
     },
     {
       "id": "residiuum",
-      "package": "tests",
-      "main": "examples/residiuum/Main.ob",
+      "package": "examples/residiuum",
       "profiles": [
         "debug",
         "optimized"
       ]
+    },
+    {
+      "id": "stream",
+      "package": "examples/stream",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "lines",
+      "package": "examples/lines",
+      "profiles": [
+        "debug",
+        "optimized"
+      ],
+      "input": "{\"name\":\"Ada\",\"born\":1815}\n{\"born\":1906,\"name\":\"Grace \\u0048opper\"}\n{\"tags\":[\"x\",{\"name\":\"inner\"}],\"name\":\"Zo\\u00eb\"}\n{\"name\":\"Edsger\",}\n{\"name\":[\"not\",\"text\"]}\n{\"title\":\"none\"}\n{\"name\":\"Barbara\"}\r\n",
+      "output": "line 1: Ada\nline 2: Grace Hopper\nline 3: Zoë\nline 4: Syntax at byte 17\nline 5: no name\nline 6: no name\nline 7: Barbara\n"
     }
   ],
   "faults": [
@@ -98,7 +140,7 @@
       "old": "IF b = 224 THEN r.utfLow := 160",
       "new": "IF b = 224 THEN r.utfLow := 128",
       "caught": {
-        "says": "Main.ob:98:"
+        "at": "(* E0 80: overlong *)"
       }
     },
     {
@@ -142,6 +184,16 @@
       }
     },
     {
+      "id": "large-token",
+      "file": "src/JSON.ob",
+      "client": "self",
+      "old": "ELSE scratch[r.used] := b; INC(r.used) END",
+      "new": "ELSIF r.used >= 65536 THEN Fail(r, TooLarge, r.offset-1) ELSE scratch[r.used] := b; INC(r.used) END",
+      "caught": {
+        "at": "ASSERT((Put(r, stack, storageScratch, b, item, last, ready) = J.NeedInput) & ~ready)"
+      }
+    },
+    {
       "id": "writer-cap",
       "file": "src/JSON/Writer.ob",
       "client": "self",
@@ -150,11 +202,81 @@
       "caught": {
         "at": "ASSERT(W.InitWithStack(w, ws, 1024, 8))"
       }
+    },
+    {
+      "id": "hex-lower",
+      "file": "src/JSON.ob",
+      "client": "self",
+      "old": "THEN n := b-87 ELSE",
+      "new": "THEN n := b-86 ELSE",
+      "caught": {
+        "at": "(log.offset[3] = 7))"
+      }
+    },
+    {
+      "id": "empty-input",
+      "file": "src/JSON.ob",
+      "client": "self",
+      "old": "OR (r.depth # 0) OR (r.root = 0) THEN",
+      "new": "OR (r.depth # 0) THEN",
+      "caught": {
+        "at": "(* nothing at all *)"
+      }
+    },
+    {
+      "id": "writer-busy",
+      "file": "src/JSON/Writer.ob",
+      "client": "self",
+      "old": "ELSIF w.pending # 0 THEN status := Busy ELSE status := Ok END",
+      "new": "ELSE status := Ok END",
+      "caught": {
+        "at": "(* the string is still staged *)"
+      }
+    },
+    {
+      "id": "inline-reset",
+      "file": "src/JSON.ob",
+      "client": "self",
+      "old": "(depth <= MaxDepth) & (tokenBytes >= 0) & (inputBytes >= 0)",
+      "new": "(depth <= MaxDepth + 1) & (tokenBytes >= 0) & (inputBytes >= 0)",
+      "caught": {
+        "at": "ASSERT(~J.Reset(r, 65, 8, 20))"
+      }
+    },
+    {
+      "id": "writer-inline",
+      "file": "src/JSON/Writer.ob",
+      "client": "self",
+      "old": "(depth <= MaxDepth) & (tokenBytes >= 0);",
+      "new": "(depth <= MaxDepth + 1) & (tokenBytes >= 0);",
+      "caught": {
+        "at": "ASSERT(~W.Init(w, W.MaxDepth + 1, 8))"
+      }
+    },
+    {
+      "id": "short-stack",
+      "file": "src/JSON.ob",
+      "client": "self",
+      "old": "LEN(stack) < r.maxDepth THEN status := ShortBuffer\n  ELSE status := NextCore",
+      "new": "LEN(stack) < r.depth THEN status := ShortBuffer\n  ELSE status := NextCore",
+      "caught": {
+        "at": "ASSERT(J.NextWithStack(r, short, wire, pos, used, scratch, item) = J.ShortBuffer)"
+      }
+    },
+    {
+      "id": "writer-short-stack",
+      "file": "src/JSON/Writer.ob",
+      "client": "self",
+      "old": "external & (LEN(stack) < w.maxDepth)",
+      "new": "external & (LEN(stack) < w.depth)",
+      "caught": {
+        "at": "ASSERT(W.BeginArrayWithStack(w, short, stage) = W.NoSpace)"
+      }
     }
   ],
   "example": {
     "package": "examples",
-    "main": "examples/Main.ob",
-    "profile": "heap-free"
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
   }
 }

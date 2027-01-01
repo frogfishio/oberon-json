@@ -1,5 +1,21 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 IMPORT J := JSON, W := JSON.Writer;
+
+CONST StorageTokenBytes = 1048576;
+  Deep = 100000;   (* a caller-chosen depth far beyond the inline frames *)
+TYPE
+  (* Everything one reading of a text gave: each event, the bytes of each
+     token one after another, and the status and position it stopped with. *)
+  Log = RECORD
+    n, size, status, at: INTEGER;
+    kind, offset, count, from: ARRAY 40 OF INTEGER;
+    flag: ARRAY 40 OF BOOLEAN;
+    bytes: ARRAY 512 OF BYTE
+  END;
+VAR storageScratch: ARRAY StorageTokenBytes OF BYTE;
+    deepStack: ARRAY Deep OF INTEGER; deepWire: ARRAY 2 * Deep + 8 OF BYTE;
 
 PROCEDURE Check(seen: INTEGER; item: J.Event; scratch: ARRAY OF BYTE);
 BEGIN
@@ -95,7 +111,7 @@ BEGIN
   ASSERT((J.Next(r, data, pos, 2, scratch, item) = J.BadUTF8) & (J.ErrorAt(r) = 1));
   ASSERT((J.Next(r, data, pos, 2, scratch, item) = J.BadUTF8) & (J.ErrorAt(r) = 1));
   data[1] := 224; data[2] := 128; pos := 0; ASSERT(J.Reset(r, 4, 8, 20));
-  ASSERT((J.Next(r, data, pos, 3, scratch, item) = J.BadUTF8) & (J.ErrorAt(r) = 2));
+  ASSERT((J.Next(r, data, pos, 3, scratch, item) = J.BadUTF8) & (J.ErrorAt(r) = 2)); (* E0 80: overlong *)
   data[1] := 237; data[2] := 160; pos := 0; ASSERT(J.Reset(r, 4, 8, 20));
   ASSERT((J.Next(r, data, pos, 3, scratch, item) = J.BadUTF8) & (J.ErrorAt(r) = 2));
   data[1] := 244; data[2] := 144; pos := 0; ASSERT(J.Reset(r, 4, 8, 20));
@@ -221,6 +237,391 @@ BEGIN
   ASSERT(W.BeginArrayWithStack(w2, ws2, stage) = W.Ok); used := 0; Drain(w2, stage, wire, used)
 END DeepCases;
 
+PROCEDURE Put(VAR r: J.Reader; VAR stack: ARRAY OF INTEGER; VAR scratch: ARRAY OF BYTE;
+              b: BYTE; VAR item: J.Event; VAR last: J.Event; VAR ready: BOOLEAN): INTEGER;
+VAR one: ARRAY 1 OF BYTE; pos, status: INTEGER;
+BEGIN
+  ready := FALSE; one[0] := b; pos := 0;
+  status := J.NextWithStack(r, stack, one, pos, 1, scratch, item);
+  IF status = J.Ready THEN last := item; ready := TRUE END;
+  ASSERT(pos = 1)
+RETURN status END Put;
+
+PROCEDURE PutBytes(VAR r: J.Reader; VAR stack: ARRAY OF INTEGER; VAR scratch: ARRAY OF BYTE;
+                   text: ARRAY OF BYTE; VAR item: J.Event; VAR last: J.Event; VAR ready: BOOLEAN): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(text)-1 DO
+    status := Put(r, stack, scratch, text[i], item, last, ready);
+    IF i < LEN(text)-1 THEN ASSERT((status = J.NeedInput) & ~ready) END
+  END
+RETURN status END PutBytes;
+
+PROCEDURE SamePrefix(data, want: ARRAY OF BYTE): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := LEN(data) >= LEN(want); i := 0;
+  WHILE same & (i < LEN(want)) DO same := data[i] = want[i]; INC(i) END
+RETURN same END SamePrefix;
+
+PROCEDURE StorageCases;
+VAR r: J.Reader; item, last: J.Event; stack: ARRAY 65 OF INTEGER;
+    tiny, short: ARRAY 1 OF BYTE; i, pos, status: INTEGER; b: BYTE; ready: BOOLEAN;
+BEGIN
+  (* Fixed caller storage forwarded unchanged through the public open-array calls. *)
+  ASSERT(J.ResetWithStack(r, stack, 65, StorageTokenBytes, StorageTokenBytes*3));
+  tiny[0] := 123; pos := 0;
+  ASSERT((J.NextWithStack(r, stack, tiny, pos, 1, short, item) = J.ShortBuffer) & (pos = 0));
+  ASSERT(J.NextWithStack(r, stack, tiny, pos, 1, storageScratch, item) = J.Ready);
+  ASSERT((item.kind = J.StartObject) & (item.offset = 0));
+  ASSERT((PutBytes(r, stack, storageScratch, "\""::bytes, item, last, ready) = J.NeedInput) & ~ready);
+  FOR i := 0 TO StorageTokenBytes-1 DO
+    b := 97 + i MOD 26;
+    ASSERT((Put(r, stack, storageScratch, b, item, last, ready) = J.NeedInput) & ~ready)
+  END;
+  ASSERT((PutBytes(r, stack, storageScratch, "\""::bytes, item, last, ready) = J.Ready) & ready);
+  ASSERT((last.kind = J.Key) & (last.count = StorageTokenBytes));
+  FOR i := 0 TO StorageTokenBytes-1 DO ASSERT(storageScratch[i] = 97 + i MOD 26) END;
+  ASSERT((PutBytes(r, stack, storageScratch, ":\""::bytes, item, last, ready) = J.NeedInput) & ~ready);
+  (* Each encoded byte is a separate input chunk. *)
+  ASSERT((PutBytes(r, stack, storageScratch, "é\\n\\uD83D\\uDE00"::bytes, item, last, ready) = J.NeedInput) & ~ready);
+  FOR i := 0 TO StorageTokenBytes-8 DO
+    ASSERT((PutBytes(r, stack, storageScratch, "a"::bytes, item, last, ready) = J.NeedInput) & ~ready)
+  END;
+  ASSERT((PutBytes(r, stack, storageScratch, "\""::bytes, item, last, ready) = J.Ready) & ready);
+  ASSERT((last.kind = J.StringValue) & (last.count = StorageTokenBytes));
+  ASSERT((storageScratch[0] = 195) & (storageScratch[1] = 169) & (storageScratch[2] = 10) &
+         (storageScratch[3] = 240) & (storageScratch[4] = 159) & (storageScratch[5] = 152) &
+         (storageScratch[6] = 128));
+  FOR i := 7 TO StorageTokenBytes-1 DO ASSERT(storageScratch[i] = 97) END;
+  ASSERT((PutBytes(r, stack, storageScratch, "}"::bytes, item, last, ready) = J.Ready) & ready);
+  ASSERT(last.kind = J.EndObject);
+  ASSERT(J.FinishWithStack(r, stack, storageScratch, item) = J.End);
+
+  ASSERT(J.ResetWithStack(r, stack, 65, StorageTokenBytes, StorageTokenBytes*2));
+  ASSERT((PutBytes(r, stack, storageScratch, "\""::bytes, item, last, ready) = J.NeedInput) & ~ready);
+  FOR i := 0 TO StorageTokenBytes-1 DO
+    ASSERT((PutBytes(r, stack, storageScratch, "a"::bytes, item, last, ready) = J.NeedInput) & ~ready)
+  END;
+  ASSERT((PutBytes(r, stack, storageScratch, "\""::bytes, item, last, ready) = J.Ready) & ready);
+  ASSERT((last.kind = J.StringValue) & (last.count = StorageTokenBytes));
+  ASSERT((PutBytes(r, stack, storageScratch, "!"::bytes, item, last, ready) = J.Syntax) &
+         (J.ErrorAt(r) = StorageTokenBytes+2));
+  ASSERT(J.FinishWithStack(r, stack, storageScratch, item) = J.Syntax);
+
+  ASSERT(J.ResetWithStack(r, stack, 65, 16, 64));
+  ASSERT((PutBytes(r, stack, storageScratch, "-12.34e+56"::bytes, item, last, ready) = J.NeedInput) & ~ready);
+  ASSERT(J.FinishWithStack(r, stack, short, item) = J.ShortBuffer);
+  ASSERT(J.FinishWithStack(r, stack, storageScratch, item) = J.Ready);
+  ASSERT((item.kind = J.Number) & (item.count = LEN("-12.34e+56"::bytes)) &
+         SamePrefix(storageScratch, "-12.34e+56"::bytes));
+  ASSERT(J.FinishWithStack(r, stack, storageScratch, item) = J.End);
+  ASSERT(J.ResetWithStack(r, stack, 65, 16, 256));
+  FOR i := 0 TO 64 DO ASSERT((PutBytes(r, stack, storageScratch, "["::bytes, item, last, ready) = J.Ready) & ready) END;
+  FOR i := 0 TO 64 DO ASSERT((PutBytes(r, stack, storageScratch, "]"::bytes, item, last, ready) = J.Ready) & ready) END;
+  ASSERT(J.FinishWithStack(r, stack, storageScratch, item) = J.End);
+  ASSERT(J.ResetWithStack(r, stack, 64, 16, 256));
+  FOR i := 0 TO 63 DO ASSERT((PutBytes(r, stack, storageScratch, "["::bytes, item, last, ready) = J.Ready) & ready) END;
+  ASSERT((PutBytes(r, stack, storageScratch, "["::bytes, item, last, ready) = J.TooDeep) & (J.ErrorAt(r) = 64))
+END StorageCases;
+
+PROCEDURE Note(VAR log: Log; item: J.Event; scratch: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN
+  ASSERT(log.n < LEN(log.kind));
+  log.kind[log.n] := item.kind; log.offset[log.n] := item.offset; log.count[log.n] := item.count;
+  log.flag[log.n] := item.boolean; log.from[log.n] := log.size;
+  IF (item.kind = J.Key) OR (item.kind = J.StringValue) OR (item.kind = J.Number) THEN
+    FOR i := 0 TO item.count-1 DO log.bytes[log.size] := scratch[i]; INC(log.size) END
+  ELSE ASSERT(item.count = 0) END;
+  INC(log.n)
+END Note;
+
+(* Read text up to first, then step bytes at a time, then say it has ended.
+   A failure must stay, at the same byte, without using more input. *)
+PROCEDURE Run(text: ARRAY OF BYTE; first, step, depth, tokens: INTEGER; VAR log: Log);
+VAR r: J.Reader; item: J.Event; scratch: ARRAY 64 OF BYTE; pos, limit, status: INTEGER;
+BEGIN
+  ASSERT(J.Reset(r, depth, tokens, LEN(text)));
+  log.n := 0; log.size := 0; pos := 0; limit := first; status := J.NeedInput;
+  WHILE status = J.NeedInput DO
+    IF limit > LEN(text) THEN limit := LEN(text) END;
+    status := J.Next(r, text, pos, limit, scratch, item);
+    WHILE status = J.Ready DO Note(log, item, scratch); status := J.Next(r, text, pos, limit, scratch, item) END;
+    IF status = J.NeedInput THEN
+      ASSERT(pos = limit);
+      IF pos = LEN(text) THEN
+        status := J.Finish(r, scratch, item);
+        WHILE status = J.Ready DO Note(log, item, scratch); status := J.Finish(r, scratch, item) END
+      ELSE limit := limit + step END
+    END
+  END;
+  log.status := status; log.at := J.ErrorAt(r);
+  IF status = J.End THEN
+    ASSERT(log.at = -1); ASSERT(J.Next(r, text, pos, LEN(text), scratch, item) = J.End);
+    ASSERT(J.Finish(r, scratch, item) = J.End)
+  ELSE
+    pos := 0; ASSERT((J.Next(r, text, pos, LEN(text), scratch, item) = status) & (pos = 0));
+    ASSERT((J.Finish(r, scratch, item) = status) & (J.ErrorAt(r) = log.at))
+  END
+END Run;
+
+PROCEDURE SameLog(a, b: Log): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := (a.n = b.n) & (a.size = b.size) & (a.status = b.status) & (a.at = b.at); i := 0;
+  WHILE same & (i < a.n) DO
+    same := (a.kind[i] = b.kind[i]) & (a.offset[i] = b.offset[i]) & (a.count[i] = b.count[i]) & (a.flag[i] = b.flag[i]);
+    INC(i)
+  END;
+  i := 0;
+  WHILE same & (i < a.size) DO same := a.bytes[i] = b.bytes[i]; INC(i) END
+RETURN same END SameLog;
+
+(* Read text whole, cut in two at every place, and a byte at a time: each
+   way must give the same events, bytes, status and position. *)
+PROCEDURE Read(text: ARRAY OF BYTE; depth, tokens: INTEGER; VAR log: Log);
+VAR other: Log; split: INTEGER;
+BEGIN
+  Run(text, LEN(text), 1, depth, tokens, log);
+  FOR split := 0 TO LEN(text) DO Run(text, split, LEN(text), depth, tokens, other); ASSERT(SameLog(log, other)) END;
+  Run(text, 0, 1, depth, tokens, other); ASSERT(SameLog(log, other))
+END Read;
+
+(* Event i is a token of this kind holding exactly want. *)
+PROCEDURE Token(log: Log; i, kind: INTEGER; want: ARRAY OF BYTE): BOOLEAN;
+VAR j: INTEGER; same: BOOLEAN;
+BEGIN
+  same := (i < log.n) & (log.kind[i] = kind) & (log.count[i] = LEN(want)); j := 0;
+  WHILE same & (j < LEN(want)) DO same := log.bytes[log.from[i]+j] = want[j]; INC(j) END
+RETURN same END Token;
+
+(* Read text, which must stop with status at byte at after n events. *)
+PROCEDURE Refused(text: ARRAY OF BYTE; depth, tokens, n, status, at: INTEGER): BOOLEAN;
+VAR log: Log;
+BEGIN Read(text, depth, tokens, log)
+RETURN (log.status = status) & (log.at = at) & (log.n = n) END Refused;
+
+PROCEDURE Edges;
+VAR r: J.Reader; item: J.Event; scratch: ARRAY 8 OF BYTE; log: Log; k: INTEGER;
+BEGIN
+  ASSERT(J.Reset(r, 4, 8, 8));
+  ASSERT((J.Finish(r, scratch, item) = J.Truncated) & (J.ErrorAt(r) = 0)); (* nothing at all *)
+  ASSERT(J.Finish(r, scratch, item) = J.Truncated);
+  (* Keys are decoded before they are given back, so differently written keys match. *)
+  Read("{\"j\":1,\"\\u006a\":2,\"\\u006A\":3,\"\\\"\\\\\\/\\b\\f\\n\\r\\t\":true}"::bytes, 4, 16, log);
+  ASSERT((log.status = J.End) & (log.n = 10));
+  ASSERT((log.kind[0] = J.StartObject) & (log.offset[0] = 0));
+  ASSERT(Token(log, 1, J.Key, "j"::bytes) & (log.offset[1] = 1));
+  ASSERT(Token(log, 2, J.Number, "1"::bytes) & (log.offset[2] = 5));
+  ASSERT(Token(log, 3, J.Key, "j"::bytes) & (log.offset[3] = 7)); (* \u006a *)
+  ASSERT(Token(log, 4, J.Number, "2"::bytes) & (log.offset[4] = 16));
+  ASSERT(Token(log, 5, J.Key, "j"::bytes) & (log.offset[5] = 18)); (* \u006A *)
+  ASSERT(Token(log, 6, J.Number, "3"::bytes) & (log.offset[6] = 27));
+  ASSERT((log.kind[7] = J.Key) & (log.offset[7] = 29) & (log.count[7] = 8)); k := log.from[7];
+  ASSERT((log.bytes[k] = 34) & (log.bytes[k+1] = 92) & (log.bytes[k+2] = 47) & (log.bytes[k+3] = 8));
+  ASSERT((log.bytes[k+4] = 12) & (log.bytes[k+5] = 10) & (log.bytes[k+6] = 13) & (log.bytes[k+7] = 9));
+  ASSERT((log.kind[8] = J.BooleanValue) & log.flag[8] & (log.offset[8] = 48));
+  ASSERT((log.kind[9] = J.EndObject) & (log.offset[9] = 52));
+  (* UTF-8 of every width and escaped pairs, cut anywhere; numbers exactly as written. *)
+  Read("[\"é€😀\",\"\\uD83D\\uDE00x\",-0,0.5e-10,1E+2,12345678901234567890123,false,null]"::bytes, 4, 32, log);
+  ASSERT((log.status = J.End) & (log.n = 10));
+  ASSERT((log.kind[0] = J.StartArray) & (log.offset[0] = 0));
+  ASSERT(Token(log, 1, J.StringValue, "é€😀"::bytes) & (log.offset[1] = 1));
+  ASSERT(Token(log, 2, J.StringValue, "😀x"::bytes) & (log.offset[2] = 13));
+  ASSERT(Token(log, 3, J.Number, "-0"::bytes) & (log.offset[3] = 29));
+  ASSERT(Token(log, 4, J.Number, "0.5e-10"::bytes) & (log.offset[4] = 32));
+  ASSERT(Token(log, 5, J.Number, "1E+2"::bytes) & (log.offset[5] = 40));
+  ASSERT(Token(log, 6, J.Number, "12345678901234567890123"::bytes) & (log.offset[6] = 45));
+  ASSERT((log.kind[7] = J.BooleanValue) & ~log.flag[7] & (log.offset[7] = 69));
+  ASSERT((log.kind[8] = J.NullValue) & (log.offset[8] = 75));
+  ASSERT((log.kind[9] = J.EndArray) & (log.offset[9] = 79));
+  Read(" {\"a\" : [ 1 , \"x\" ] } "::bytes, 4, 8, log);
+  ASSERT((log.status = J.End) & (log.n = 7));
+  ASSERT((log.offset[0] = 1) & (log.offset[1] = 2) & (log.offset[2] = 8) & (log.offset[3] = 10));
+  ASSERT((log.offset[4] = 14) & (log.offset[5] = 18) & (log.offset[6] = 20));
+  (* Mistakes late in the input, and input that ends too soon. *)
+  ASSERT(Refused("[1,2,3,{\"a\":[true,false,null]},]"::bytes, 4, 8, 12, J.Syntax, 31));
+  ASSERT(Refused("{\"a\":[1,2"::bytes, 4, 8, 5, J.Truncated, 9));
+  ASSERT(Refused("{\"a\":\"b"::bytes, 4, 8, 2, J.Truncated, 7));
+  ASSERT(Refused("tru"::bytes, 4, 8, 0, J.Truncated, 3));
+  ASSERT(Refused("-"::bytes, 4, 8, 0, J.Truncated, 1));
+  ASSERT(Refused("1."::bytes, 4, 8, 0, J.Truncated, 2));
+  ASSERT(Refused("\"\\u12"::bytes, 4, 8, 0, J.Truncated, 5));
+  ASSERT(Refused("   "::bytes, 4, 8, 0, J.Truncated, 3));
+  ASSERT(Refused("\"\\uDC00\""::bytes, 4, 8, 0, J.Syntax, 6));
+  ASSERT(Refused("\"\\uD83D\""::bytes, 4, 8, 0, J.Syntax, 7));
+  ASSERT(Refused("\"\\uD83D\\n\""::bytes, 4, 8, 0, J.Syntax, 8));
+  ASSERT(Refused("\"\\uD83D\\uD83D\""::bytes, 4, 8, 0, J.Syntax, 12));
+  ASSERT(Refused("{}x"::bytes, 4, 8, 2, J.Syntax, 2));
+  ASSERT(Refused("[1x]"::bytes, 4, 8, 1, J.Syntax, 2));
+  ASSERT(Refused("{\"a\" 1}"::bytes, 4, 8, 2, J.Syntax, 5));
+  ASSERT(Refused("[\"abcd\"]"::bytes, 4, 3, 1, J.TooLarge, 5));
+  ASSERT(Refused("[\"ab\\u00e9\"]"::bytes, 4, 3, 1, J.TooLarge, 9));
+  ASSERT(Refused("[[[]]]"::bytes, 2, 8, 2, J.TooDeep, 2))
+END Edges;
+
+(* Bytes [0, n) of out are open, then null, then close: no byte twice. *)
+PROCEDURE Nested(out: ARRAY OF BYTE; levels, used: INTEGER): BOOLEAN;
+VAR i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := used = 2 * levels + 4; i := 0;
+  WHILE ok & (i < levels) DO ok := (out[i] = 91) & (out[levels+4+i] = 93); INC(i) END
+RETURN ok & (out[levels] = 110) & (out[levels+1] = 117) & (out[levels+2] = 108) & (out[levels+3] = 108) END Nested;
+
+PROCEDURE WriterRetry;
+VAR w: W.Writer; stage, saved: ARRAY 32 OF BYTE; small: ARRAY 3 OF BYTE; four: ARRAY 4 OF BYTE;
+    out: ARRAY 64 OF BYTE; used, i: INTEGER;
+BEGIN
+  ASSERT(W.Init(w, 4, 8)); used := 0;
+  ASSERT(W.BeginArray(w, stage) = W.Ok);
+  ASSERT((W.Pull(w, stage, out, used, used) = W.WouldBlock) & (used = 0));
+  ASSERT((W.Pull(w, stage, out, used, 1) = W.Ok) & (used = 1));
+  small[0] := 77; small[1] := 78; small[2] := 79;
+  ASSERT(W.StringValue(w, "abc"::bytes, 0, 3, small) = W.NoSpace);
+  ASSERT((small[0] = 77) & (small[1] = 78) & (small[2] = 79));
+  ASSERT(W.StringValue(w, "abc"::bytes, 0, 3, stage) = W.Ok);
+  saved := stage;
+  ASSERT(W.NullValue(w, stage) = W.Busy); (* the string is still staged *)
+  FOR i := 0 TO LEN(stage)-1 DO ASSERT(stage[i] = saved[i]) END;
+  ASSERT(W.Finish(w) = W.Busy);
+  ASSERT((W.Pull(w, stage, out, used, used+2) = W.WouldBlock) & (used = 3));
+  ASSERT((W.Pull(w, stage, out, used, LEN(out)) = W.Ok) & (used = 6));
+  four[0] := 77; four[1] := 78; four[2] := 79; four[3] := 80;
+  ASSERT(W.BooleanValue(w, FALSE, four) = W.NoSpace);
+  ASSERT(W.NullValue(w, four) = W.NoSpace); (* ",null" is one byte more than four *)
+  ASSERT((four[0] = 77) & (four[1] = 78) & (four[2] = 79) & (four[3] = 80));
+  ASSERT(W.BooleanValue(w, FALSE, stage) = W.Ok);
+  ASSERT((W.Pull(w, stage, out, used, LEN(out)) = W.Ok) & (used = 12));
+  ASSERT(W.NullValue(w, stage) = W.Ok);
+  REPEAT ASSERT(used < LEN(out)) UNTIL W.Pull(w, stage, out, used, used+1) = W.Ok;
+  ASSERT(W.EndArray(w, stage) = W.Ok);
+  ASSERT((W.Pull(w, stage, out, used, LEN(out)) = W.Ok) & (W.Finish(w) = W.Ok));
+  ASSERT((used = LEN("[\"abc\",false,null]"::bytes)) & SamePrefix(out, "[\"abc\",false,null]"::bytes))
+END WriterRetry;
+
+(* The reader's and writer's own frames: 64 levels, and not 65. *)
+PROCEDURE InlineDepth;
+VAR r: J.Reader; w: W.Writer; item: J.Event; scratch: ARRAY 8 OF BYTE; stage: ARRAY 8 OF BYTE;
+    out: ARRAY 160 OF BYTE; i, pos, used, seen, status: INTEGER;
+BEGIN
+  FOR i := 0 TO J.MaxDepth-1 DO deepWire[i] := 91; deepWire[J.MaxDepth+i] := 93 END;
+  ASSERT(J.Reset(r, J.MaxDepth, 8, 200)); pos := 0; seen := 0;
+  status := J.Next(r, deepWire, pos, 10, scratch, item);
+  WHILE status = J.Ready DO INC(seen); status := J.Next(r, deepWire, pos, 10, scratch, item) END;
+  ASSERT((status = J.NeedInput) & (seen = 10));
+  ASSERT(~J.Reset(r, J.MaxDepth + 1, 8, 200)); (* and the reader goes on as it was *)
+  status := J.Next(r, deepWire, pos, 2 * J.MaxDepth, scratch, item);
+  WHILE status = J.Ready DO INC(seen); status := J.Next(r, deepWire, pos, 2 * J.MaxDepth, scratch, item) END;
+  ASSERT((status = J.NeedInput) & (seen = 2 * J.MaxDepth) & (J.Finish(r, scratch, item) = J.End));
+  FOR i := 0 TO J.MaxDepth DO deepWire[i] := 91 END;
+  ASSERT(J.Reset(r, J.MaxDepth, 8, 200)); pos := 0; seen := 0;
+  status := J.Next(r, deepWire, pos, J.MaxDepth + 1, scratch, item);
+  WHILE status = J.Ready DO INC(seen); status := J.Next(r, deepWire, pos, J.MaxDepth + 1, scratch, item) END;
+  ASSERT((status = J.TooDeep) & (seen = J.MaxDepth) & (J.ErrorAt(r) = J.MaxDepth) & (pos = J.MaxDepth + 1));
+  ASSERT((J.Next(r, deepWire, pos, J.MaxDepth + 1, scratch, item) = J.TooDeep) & (J.ErrorAt(r) = J.MaxDepth));
+  ASSERT(J.Finish(r, scratch, item) = J.TooDeep);
+
+  ASSERT(W.Init(w, W.MaxDepth, 8)); used := 0;
+  FOR i := 1 TO W.MaxDepth DO
+    ASSERT(W.BeginArray(w, stage) = W.Ok); ASSERT(W.Pull(w, stage, out, used, LEN(out)) = W.Ok)
+  END;
+  stage[0] := 77; ASSERT((W.BeginObject(w, stage) = W.TooDeep) & (stage[0] = 77));
+  ASSERT(~W.Init(w, W.MaxDepth + 1, 8)); (* and the writer goes on as it was *)
+  ASSERT(W.NullValue(w, stage) = W.Ok); ASSERT(W.Pull(w, stage, out, used, LEN(out)) = W.Ok);
+  FOR i := 1 TO W.MaxDepth DO
+    ASSERT(W.EndArray(w, stage) = W.Ok); ASSERT(W.Pull(w, stage, out, used, LEN(out)) = W.Ok)
+  END;
+  ASSERT((W.Finish(w) = W.Ok) & Nested(out, W.MaxDepth, used))
+END InlineDepth;
+
+(* Read deepWire[0, used) through a small piece, as input arrives; give the
+   status it stops with, and count the events. *)
+PROCEDURE ReadDeep(VAR r: J.Reader; used: INTEGER; VAR seen: INTEGER): INTEGER;
+VAR piece: ARRAY 64 OF BYTE; scratch: ARRAY 8 OF BYTE; item: J.Event;
+    at, n, pos, i, status: INTEGER;
+BEGIN
+  at := 0; seen := 0; status := J.NeedInput;
+  WHILE (status = J.NeedInput) & (at < used) DO
+    n := used - at; IF n > LEN(piece) THEN n := LEN(piece) END;
+    FOR i := 0 TO n-1 DO piece[i] := deepWire[at+i] END;
+    pos := 0; status := J.NextWithStack(r, deepStack, piece, pos, n, scratch, item);
+    WHILE status = J.Ready DO
+      IF seen < Deep THEN ASSERT((item.kind = J.StartArray) & (item.offset = seen))
+      ELSIF seen = Deep THEN ASSERT((item.kind = J.NullValue) & (item.offset = Deep))
+      ELSE ASSERT((item.kind = J.EndArray) & (item.offset = seen + 3)) END;
+      INC(seen); status := J.NextWithStack(r, deepStack, piece, pos, n, scratch, item)
+    END;
+    at := at + pos
+  END;
+  IF status = J.NeedInput THEN status := J.FinishWithStack(r, deepStack, scratch, item) END
+RETURN status END ReadDeep;
+
+(* A depth the caller chooses, far beyond the inline frames, and one beyond the stack. *)
+PROCEDURE CallerDepth;
+VAR r: J.Reader; w: W.Writer; stage: ARRAY 16 OF BYTE; scratch: ARRAY 8 OF BYTE; item: J.Event;
+    i, used, seen: INTEGER;
+BEGIN
+  ASSERT(~W.InitWithStack(w, deepStack, Deep + 1, 8));
+  ASSERT(W.InitWithStack(w, deepStack, Deep, 8)); used := 0;
+  FOR i := 1 TO Deep DO
+    ASSERT(W.BeginArrayWithStack(w, deepStack, stage) = W.Ok);
+    ASSERT(W.Pull(w, stage, deepWire, used, LEN(deepWire)) = W.Ok)
+  END;
+  stage[0] := 77; ASSERT((W.BeginObjectWithStack(w, deepStack, stage) = W.TooDeep) & (stage[0] = 77));
+  ASSERT(W.NullValueWithStack(w, deepStack, stage) = W.Ok); ASSERT(W.Pull(w, stage, deepWire, used, LEN(deepWire)) = W.Ok);
+  FOR i := 1 TO Deep DO
+    ASSERT(W.EndArrayWithStack(w, deepStack, stage) = W.Ok);
+    ASSERT(W.Pull(w, stage, deepWire, used, LEN(deepWire)) = W.Ok)
+  END;
+  ASSERT((W.Finish(w) = W.Ok) & Nested(deepWire, Deep, used));
+
+  ASSERT(~J.ResetWithStack(r, deepStack, Deep + 1, 8, used));
+  ASSERT(J.ResetWithStack(r, deepStack, Deep, 8, used));
+  ASSERT((ReadDeep(r, used, seen) = J.End) & (seen = 2 * Deep + 1));
+  (* One level fewer than the text: refused at its deepest bracket, then again. *)
+  ASSERT(J.ResetWithStack(r, deepStack, Deep - 1, 8, used));
+  ASSERT((ReadDeep(r, used, seen) = J.TooDeep) & (seen = Deep - 1) & (J.ErrorAt(r) = Deep - 1));
+  ASSERT(J.FinishWithStack(r, deepStack, scratch, item) = J.TooDeep);
+  ASSERT(J.ErrorAt(r) = Deep - 1)
+END CallerDepth;
+
+(* A stack too short for the depth asked for, offered in the middle of a
+   value, is refused without a change; the right one then carries on. *)
+PROCEDURE ShortStack;
+VAR r: J.Reader; w: W.Writer; item: J.Event; rs, ws: ARRAY 65 OF INTEGER; short: ARRAY 20 OF INTEGER;
+    wire: ARRAY 32 OF BYTE; out: ARRAY 32 OF BYTE; scratch: ARRAY 8 OF BYTE; stage: ARRAY 8 OF BYTE;
+    i, pos, used, seen, status: INTEGER;
+BEGIN
+  FOR i := 0 TO 11 DO wire[i] := 91; wire[13+i] := 93 END; wire[12] := 49;
+  ASSERT(J.ResetWithStack(r, rs, 65, 8, 100)); pos := 0;
+  FOR i := 1 TO 10 DO ASSERT(J.NextWithStack(r, rs, wire, pos, 25, scratch, item) = J.Ready) END;
+  ASSERT((J.NextWithStack(r, short, wire, pos, 25, scratch, item) = J.ShortBuffer) & (pos = 10) & (J.ErrorAt(r) = -1));
+  ASSERT(J.FinishWithStack(r, short, scratch, item) = J.ShortBuffer);
+  seen := 0; status := J.NextWithStack(r, rs, wire, pos, 25, scratch, item);
+  WHILE status = J.Ready DO
+    IF seen < 2 THEN ASSERT((item.kind = J.StartArray) & (item.offset = 10 + seen))
+    ELSIF seen = 2 THEN ASSERT((item.kind = J.Number) & (item.offset = 12) & (item.count = 1) & (scratch[0] = 49))
+    ELSE ASSERT((item.kind = J.EndArray) & (item.offset = 10 + seen)) END;
+    INC(seen); status := J.NextWithStack(r, rs, wire, pos, 25, scratch, item)
+  END;
+  ASSERT((status = J.NeedInput) & (seen = 15) & (pos = 25));
+  ASSERT(J.FinishWithStack(r, rs, scratch, item) = J.End);
+
+  ASSERT(W.InitWithStack(w, ws, 65, 8)); used := 0;
+  FOR i := 1 TO 10 DO
+    ASSERT(W.BeginArrayWithStack(w, ws, stage) = W.Ok); ASSERT(W.Pull(w, stage, out, used, LEN(out)) = W.Ok)
+  END;
+  stage[0] := 77;
+  ASSERT((W.BeginArrayWithStack(w, short, stage) = W.NoSpace) & (stage[0] = 77));
+  ASSERT((W.NullValueWithStack(w, short, stage) = W.NoSpace) & (stage[0] = 77));
+  ASSERT(W.NullValueWithStack(w, ws, stage) = W.Ok); ASSERT(W.Pull(w, stage, out, used, LEN(out)) = W.Ok);
+  FOR i := 1 TO 10 DO
+    ASSERT(W.EndArrayWithStack(w, ws, stage) = W.Ok); ASSERT(W.Pull(w, stage, out, used, LEN(out)) = W.Ok)
+  END;
+  ASSERT((W.Finish(w) = W.Ok) & Nested(out, 10, used))
+END ShortStack;
+
 PROCEDURE main(): INTEGER;
 VAR data: ARRAY 32 OF BYTE; chunk: ARRAY 1 OF BYTE; bad: ARRAY 4 OF BYTE; scratch: ARRAY 16 OF BYTE; tiny: ARRAY 1 OF BYTE;
     r: J.Reader; item: J.Event; pos, split, pass, limit, status, seen: INTEGER;
@@ -294,6 +695,7 @@ BEGIN
   pos := 0; ASSERT(J.Reset(r, 8, 16, 32));
   ASSERT((J.Next(r, bad, pos, 2, tiny, item) = J.ShortBuffer) & (pos = 0));
   ASSERT((J.Next(r, bad, pos, 5, scratch, item) = J.InvalidRange) & (pos = 0));
-  ReaderEdges; WriterCases; DeepCases
+  ReaderEdges; WriterCases; DeepCases; StorageCases;
+  Edges; WriterRetry; InlineDepth; CallerDepth; ShortStack
 RETURN 0 END main;
 END Main.

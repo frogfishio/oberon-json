@@ -1,0 +1,116 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+(* Print the "name" of each record in JSON Lines read from standard input.
+   Each line is one value: the reader starts again after every line ending,
+   and a bad line is reported with the byte, counted from 0 in the line,
+   that shows what is wrong with it. *)
+IMPORT J := JSON, IO, C := IO.Console, Text, Bytes;
+
+CONST Longest = 4096;     (* the longest line, and so the longest token *)
+      Deepest = 1000;     (* the most containers open at once *)
+VAR chunk: ARRAY 7 OF BYTE;                 (* a piece of the input *)
+    scratch, name: ARRAY Longest OF BYTE;   (* the token, and a copy of the name *)
+    stack: ARRAY Deepest OF INTEGER;        (* the reader's open containers *)
+    reader: J.Reader;
+    line, depth, found, failure, at: INTEGER;
+    expect: BOOLEAN;                        (* the next value is the name *)
+
+PROCEDURE Start;
+BEGIN
+  ASSERT(J.ResetWithStack(reader, stack, Deepest, Longest, Longest));
+  depth := 0; found := -1; failure := J.Ready; at := -1; expect := FALSE
+END Start;
+
+(* The key in scratch is "name", after its escapes were decoded. *)
+PROCEDURE IsName(count: INTEGER): BOOLEAN;
+RETURN (count = 4) & (scratch[0] = 110) & (scratch[1] = 97) & (scratch[2] = 109) & (scratch[3] = 101)
+END IsName;
+
+(* One event. The name is copied before the reader uses scratch again. *)
+PROCEDURE Event(e: J.Event);
+VAR i: INTEGER;
+BEGIN
+  IF (e.kind = J.StartObject) OR (e.kind = J.StartArray) THEN INC(depth); expect := FALSE
+  ELSIF (e.kind = J.EndObject) OR (e.kind = J.EndArray) THEN DEC(depth)
+  ELSIF e.kind = J.Key THEN expect := (depth = 1) & IsName(e.count)
+  ELSE
+    IF expect & (e.kind = J.StringValue) THEN
+      FOR i := 0 TO e.count - 1 DO name[i] := scratch[i] END;
+      found := e.count
+    END;
+    expect := FALSE
+  END
+END Event;
+
+PROCEDURE Failed(status: INTEGER);
+BEGIN
+  IF failure = J.Ready THEN failure := status; at := J.ErrorAt(reader) END
+END Failed;
+
+(* Give src[pos, limit), part of one line, to the reader. After it fails,
+   the rest of the line is passed over. *)
+PROCEDURE Data(src: ARRAY OF BYTE; start, limit: INTEGER);
+VAR pos, status: INTEGER; e: J.Event;
+BEGIN
+  pos := start;
+  WHILE (failure = J.Ready) & (pos < limit) DO
+    status := J.NextWithStack(reader, stack, src, pos, limit, scratch, e);
+    IF status = J.Ready THEN Event(e)
+    ELSIF status # J.NeedInput THEN Failed(status) END
+  END
+END Data;
+
+PROCEDURE Name(status: INTEGER): STRING;
+VAR word: STRING;
+BEGIN
+  CASE status OF
+    J.Syntax: word := "Syntax"
+  | J.BadUTF8: word := "BadUTF8"
+  | J.TooDeep: word := "TooDeep"
+  | J.TooLarge: word := "TooLarge"
+  | J.Truncated: word := "Truncated"
+  END
+RETURN word END Name;
+
+(* The line has ended: finish the value, say what it held, and start again. *)
+PROCEDURE EndLine;
+VAR status, errorAt: INTEGER; e: J.Event; part: Bytes.Range; value, said: STRING;
+BEGIN
+  IF failure = J.Ready THEN
+    REPEAT
+      status := J.FinishWithStack(reader, stack, scratch, e);
+      IF status = J.Ready THEN Event(e) END
+    UNTIL status # J.Ready;
+    IF status # J.End THEN Failed(status) END
+  END;
+  said := "line " + Text.FromInt(line) + ": ";
+  IF failure # J.Ready THEN said := said + Name(failure) + " at byte " + Text.FromInt(at)
+  ELSIF found < 0 THEN said := said + "no name"
+  ELSE
+    ASSERT(Bytes.Prefix(name, found, part) & (Text.DecodeField(name, part, value, errorAt) = 0));
+    said := said + value
+  END;
+  ASSERT(C.PrintLine(said) = IO.Ok);
+  INC(line); Start
+END EndLine;
+
+PROCEDURE main(): INTEGER;
+VAR got, size, pos, start: INTEGER; open: BOOLEAN;
+BEGIN
+  line := 1; open := FALSE; Start;
+  REPEAT
+    got := C.ReadSome(chunk, 0, LEN(chunk), size);
+    IF got = IO.Ok THEN
+      start := 0;
+      FOR pos := 0 TO size - 1 DO
+        IF chunk[pos] = 10 THEN Data(chunk, start, pos); EndLine; start := pos + 1; open := FALSE END
+      END;
+      IF start < size THEN Data(chunk, start, size); open := TRUE END
+    ELSE ASSERT(got = IO.End)
+    END
+  UNTIL got # IO.Ok;
+  IF open THEN EndLine END;
+  RETURN 0
+END main;
+END Main.

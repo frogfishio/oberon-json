@@ -1,0 +1,109 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+(* Write a small JSON object, read it back event by event, then read a broken one. *)
+IMPORT J := JSON, W := JSON.Writer, IO, C := IO.Console, Text, Bytes;
+
+VAR stage: ARRAY 64 OF BYTE;   (* the token being written *)
+    file: ARRAY 256 OF BYTE;   (* the JSON text *)
+    size: INTEGER;             (* how much of it is used *)
+
+(* The token was staged: copy it to the end of the file. *)
+PROCEDURE Put(VAR w: W.Writer; status: INTEGER);
+BEGIN
+  ASSERT(status = W.Ok);
+  ASSERT(W.Pull(w, stage, file, size, LEN(file)) = W.Ok)
+END Put;
+
+PROCEDURE Key(VAR w: W.Writer; name: ARRAY OF BYTE);
+BEGIN Put(w, W.Key(w, name, 0, LEN(name), stage)) END Key;
+
+PROCEDURE Str(VAR w: W.Writer; value: ARRAY OF BYTE);
+BEGIN Put(w, W.StringValue(w, value, 0, LEN(value), stage)) END Str;
+
+PROCEDURE Write;
+VAR w: W.Writer;
+BEGIN
+  ASSERT(W.Init(w, 4, 32)); size := 0;
+  Put(w, W.BeginObject(w, stage));
+  Key(w, "name"::bytes); Str(w, "Ada Lovelace"::bytes);
+  Key(w, "born"::bytes); Put(w, W.Number(w, "1815"::bytes, 0, 4, stage));
+  Key(w, "tags"::bytes); Put(w, W.BeginArray(w, stage));
+  Str(w, "math"::bytes); Str(w, "poetry"::bytes); Put(w, W.EndArray(w, stage));
+  Key(w, "note"::bytes); Str(w, "wrote \"Note G\""::bytes);
+  Key(w, "alive"::bytes); Put(w, W.BooleanValue(w, FALSE, stage));
+  Key(w, "heir"::bytes); Put(w, W.NullValue(w, stage));
+  Put(w, W.EndObject(w, stage));
+  ASSERT(W.Finish(w) = W.Ok)
+END Write;
+
+(* The first count bytes of bytes, as text. *)
+PROCEDURE Decoded(bytes: ARRAY OF BYTE; count: INTEGER): STRING;
+VAR part: Bytes.Range; text: STRING; at: INTEGER;
+BEGIN
+  ASSERT(Bytes.Prefix(bytes, count, part) & (Text.DecodeField(bytes, part, text, at) = 0))
+RETURN text END Decoded;
+
+PROCEDURE Show(e: J.Event; scratch: ARRAY OF BYTE);
+VAR line: STRING;
+BEGIN
+  CASE e.kind OF
+    J.StartObject: line := "object"
+  | J.EndObject: line := "end object"
+  | J.StartArray: line := "array"
+  | J.EndArray: line := "end array"
+  | J.Key: line := "key " + Decoded(scratch, e.count)
+  | J.StringValue: line := "string " + Decoded(scratch, e.count)
+  | J.Number: line := "number " + Decoded(scratch, e.count)
+  | J.BooleanValue: IF e.boolean THEN line := "true" ELSE line := "false" END
+  | J.NullValue: line := "null"
+  END;
+  ASSERT(C.PrintLine(line) = IO.Ok)
+END Show;
+
+(* Read the file five bytes at a time, as if it came from a network. *)
+PROCEDURE Read;
+VAR r: J.Reader; e: J.Event; scratch: ARRAY 32 OF BYTE; pos, limit, status: INTEGER;
+BEGIN
+  ASSERT(J.Reset(r, 4, LEN(scratch), size)); pos := 0; status := J.NeedInput;
+  WHILE (status = J.NeedInput) & (pos < size) DO
+    limit := pos + 5; IF limit > size THEN limit := size END;
+    status := J.Next(r, file, pos, limit, scratch, e);
+    WHILE status = J.Ready DO Show(e, scratch); status := J.Next(r, file, pos, limit, scratch, e) END
+  END;
+  REPEAT
+    status := J.Finish(r, scratch, e);
+    IF status = J.Ready THEN Show(e, scratch) END
+  UNTIL status # J.Ready;
+  ASSERT(status = J.End)
+END Read;
+
+PROCEDURE Name(status: INTEGER): STRING;
+VAR name: STRING;
+BEGIN
+  CASE status OF
+    J.Syntax: name := "Syntax"
+  | J.BadUTF8: name := "BadUTF8"
+  | J.TooDeep: name := "TooDeep"
+  | J.TooLarge: name := "TooLarge"
+  | J.Truncated: name := "Truncated"
+  END
+RETURN name END Name;
+
+(* A comma with nothing after it: the reader names the byte that shows it. *)
+PROCEDURE Broken;
+VAR r: J.Reader; e: J.Event; scratch: ARRAY 32 OF BYTE; pos, status: INTEGER;
+BEGIN
+  ASSERT(J.Reset(r, 4, LEN(scratch), 100)); pos := 0;
+  REPEAT status := J.Next(r, "{\"born\":1815,}"::bytes, pos, 14, scratch, e) UNTIL status # J.Ready;
+  ASSERT(C.PrintLine("{\"born\":1815,} " + Name(status) + " at byte " + Text.FromInt(J.ErrorAt(r))) = IO.Ok)
+END Broken;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Write;
+  ASSERT(C.PrintLine(Decoded(file, size)) = IO.Ok);
+  Read; Broken;
+  RETURN 0
+END main;
+END Main.
